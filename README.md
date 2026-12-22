@@ -6,9 +6,23 @@ Built on llama.cpp, Skippy adds production-focused model and runtime management,
 
 Skippy supports CPU inference and GPU acceleration through Metal, CUDA, ROCm, and Vulkan. Run it on a single machine or divide one verified model across an ordered set of workers. A single CLI and configuration model takes you from local inference to multi-machine serving.
 
-## CI, testing and performance
+## About this fork
 
-Skippy needs to perform well across a wide range of hardware: Windows, DGX Spark, AMD AI PCs, macOS with Metal, plain CPUs, and more. GitHub-hosted runners can't provide the baselines needed to detect subtle performance changes across platforms this varied, so CI also runs on dedicated lab hardware. As a result, a maintainer must approve pull requests before they run on that hardware. In return, we can keep supporting this variety of hardware while continuously improving performance.
+This is the Skippy build used by [QuiltMesh](https://github.com/kdsmith18542/quiltmesh)
+for its donor stage chains. It follows
+[Mesh-LLM/skippy](https://github.com/Mesh-LLM/skippy) v0.80.18 on the
+`quiltmesh` branch and differs in these ways:
+
+- Usage analytics is removed: the `skippy-analytics` crate and the
+  `skippy analytics` command. Skippy's own telemetry stays off unless an
+  operator configures a file or an OTLP endpoint.
+- `serve` adds opt-in token ID input and output for stage 0.
+- `plan-split` accepts `--split-at` and `--run-id`, so the caller chooses the
+  layer ranges.
+
+Releases are Linux x86_64 builds for CPU, Vulkan and CUDA 12, made by
+[`quiltmesh-release.yml`](.github/workflows/quiltmesh-release.yml). The guides
+below are upstream's and may mention its releases and infrastructure.
 
 ## Build and run
 
@@ -19,9 +33,7 @@ just build
 ./target/debug/skippy --help
 ```
 
-`just build` produces the CLI and a verified adjacent native runtime. Private
-release bundles can be downloaded with `gh release download` and used offline.
-A typical local invocation is:
+`just build` produces the CLI and a verified adjacent native runtime. A typical local invocation is:
 
 ```bash
 ./target/debug/skippy serve --model /path/to/model.gguf
@@ -64,12 +76,3 @@ shared HTTP surface in
 The repository was extracted with filtered Git history from the original
 workspace. Its native ABI and selected compatibility field names remain stable
 where changing them would invalidate existing packages or clients.
-
-## Health
-
-[![CI](https://github.com/Mesh-LLM/skippy/actions/workflows/ci.yml/badge.svg)](https://github.com/Mesh-LLM/skippy/actions/workflows/ci.yml)
-[![Inference qualification](https://github.com/Mesh-LLM/skippy/actions/workflows/inference.yml/badge.svg?event=schedule)](https://github.com/Mesh-LLM/skippy/actions/workflows/inference.yml)
-[![Release](https://github.com/Mesh-LLM/skippy/actions/workflows/release.yml/badge.svg)](https://github.com/Mesh-LLM/skippy/actions/workflows/release.yml)
-[![Documentation](https://github.com/Mesh-LLM/skippy/actions/workflows/docs.yml/badge.svg)](https://github.com/Mesh-LLM/skippy/actions/workflows/docs.yml)
-[![Llama upgrade](https://github.com/Mesh-LLM/skippy/actions/workflows/llama-upgrade.yml/badge.svg)](https://github.com/Mesh-LLM/skippy/actions/workflows/llama-upgrade.yml)
-[![CI images](https://github.com/Mesh-LLM/skippy/actions/workflows/ci-images.yml/badge.svg)](https://github.com/Mesh-LLM/skippy/actions/workflows/ci-images.yml)

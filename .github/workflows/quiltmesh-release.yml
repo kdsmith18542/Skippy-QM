@@ -1,0 +1,81 @@
+name: QuiltMesh release
+# Builds the Linux bundles QuiltMesh pins by SHA-256. A qm-v* tag makes a draft
+# release; publishing it is a manual step.
+on:
+  push:
+    tags: ['qm-v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Linux x86_64 ${{ matrix.variant }}
+    if: github.repository == 'kdsmith18542/skippy'
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cpu
+            image: ubuntu:24.04
+          - variant: vulkan
+            image: ubuntu:24.04
+          - variant: cuda
+            image: nvidia/cuda:12.9.2-devel-ubuntu24.04@sha256:420850a3fd665171b3f1fd08946c51d50468d732a46d6c42345ea04444755048
+    env:
+      LLAMA_STAGE_CUDA_ARCHITECTURES: '61;70;75;80;86;89;90;120'
+      CARGO_BUILD_JOBS: '4'
+      SKIPPY_NATIVE_RUNTIME_ARCHIVE: '0'
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ca-certificates clang cmake curl git libclang-dev libcurl4-openssl-dev \
+            libssl-dev libzstd-dev lld mold ninja-build patchelf pkg-config python3 rustup xz-utils zlib1g-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Vulkan SDK
+        if: matrix.variant == 'vulkan'
+        run: python3 scripts/ci-vulkan-sdk.py 1.4.328.1
+      - name: Build
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.name ci
+          git config --global user.email ci@localhost
+          rustup show
+          cargo build --release --locked -p skippy-cli --features dynamic-native-runtime
+          bundle="skippy-${GITHUB_REF_NAME}-linux-x86_64-${{ matrix.variant }}"
+          scripts/package-native-runtime.sh --build --backend "${{ matrix.variant }}" \
+            --no-model-package-tool --out "stage/$bundle/native-runtimes"
+          cp target/release/skippy LICENSE "stage/$bundle/"
+          "stage/$bundle/skippy" --version
+          mkdir dist
+          tar -C stage -czf "dist/$bundle.tar.gz" "$bundle"
+          (cd dist && sha256sum "$bundle.tar.gz" > "$bundle.tar.gz.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.variant }}
+          path: dist/*
+          if-no-files-found: error
+  draft:
+    name: Draft release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY"
+          --draft --verify-tag --title "$GITHUB_REF_NAME"
+          --notes "Skippy for QuiltMesh. Source: $GITHUB_SHA."
