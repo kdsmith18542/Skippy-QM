@@ -24,7 +24,10 @@ jobs:
           - variant: cuda
             image: nvidia/cuda:12.9.2-devel-ubuntu24.04@sha256:420850a3fd665171b3f1fd08946c51d50468d732a46d6c42345ea04444755048
     env:
-      LLAMA_STAGE_CUDA_ARCHITECTURES: '61;70;75;80;86;89;90;120'
+      # Consumer GPUs only: GTX 10, GTX 16/RTX 20, RTX 30, 40 and 50.
+      LLAMA_STAGE_CUDA_ARCHITECTURES: '61;75;86;89;120'
+      # nvcc compiles the architectures of one file side by side.
+      CUDAFLAGS: '--threads 2'
       CARGO_BUILD_JOBS: '4'
       SKIPPY_NATIVE_RUNTIME_ARCHIVE: '0'
     steps:

@@ -20,7 +20,8 @@ for its donor stage chains. It follows
 - `plan-split` accepts `--split-at` and `--run-id`, so the caller chooses the
   layer ranges.
 
-Releases are Linux x86_64 builds for CPU, Vulkan and CUDA 12, made by
+Releases are Linux x86_64 builds for CPU, Vulkan and CUDA 12 (GTX 10 through
+RTX 50), made by
 [`quiltmesh-release.yml`](.github/workflows/quiltmesh-release.yml). The guides
 below are upstream's and may mention its releases and infrastructure.
 
