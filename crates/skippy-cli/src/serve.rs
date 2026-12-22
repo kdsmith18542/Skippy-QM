@@ -410,7 +410,6 @@ pub(crate) async fn serve_with_readiness(
     let api_base = format!("http://{}/v1", readiness_addr(bind_addr));
     let shutdown_requested = server.shutdown_requested;
     console::status("🧠 Loading model and starting the API")?;
-    let load_started = std::time::Instant::now();
     let mut server = tokio::spawn(server.future);
     let readiness = wait_for_ready(
         &api_base,
@@ -420,9 +419,6 @@ pub(crate) async fn serve_with_readiness(
         &shutdown_requested,
     )
     .await;
-    if !matches!(readiness, Ok(ReadinessOutcome::ShutdownRequested)) {
-        record_model_load(&model_id, load_started.elapsed(), readiness.is_ok());
-    }
     if readiness? == ReadinessOutcome::ShutdownRequested {
         return Ok(());
     }
@@ -449,8 +445,6 @@ pub(crate) async fn run_prompt(
     // process so server shutdown can terminate and join the prompt reliably.
     let mut prompt_process =
         Command::new(std::env::current_exe().context("locate skippy executable")?)
-            // Part of this serve session, which is already reported.
-            .env(skippy_analytics::ENV_ANALYTICS, "0")
             .args([
                 "--output",
                 "human",
@@ -488,18 +482,6 @@ pub(crate) fn model_open_events() -> ModelOpenEvents {
             let _ = report_model_open_event(event);
         }
     })
-}
-
-/// Report `model_load` for the public API's model.
-pub(crate) fn record_model_load(model_id: &str, elapsed: Duration, succeeded: bool) {
-    let properties = skippy_analytics::models::lookup(model_id)
-        .apply(skippy_analytics::Properties::new())
-        .with(
-            "load_ms",
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-        )
-        .with("outcome", if succeeded { "loaded" } else { "failed" });
-    skippy_analytics::capture(skippy_analytics::Event::ModelLoad, properties);
 }
 
 pub(crate) fn readiness_addr(bind_addr: SocketAddr) -> SocketAddr {

@@ -1,6 +1,6 @@
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -86,17 +86,13 @@ pub async fn serve(
         .context("residency requires an identified local source with a known size")?;
     let capacity = options.capacity_bytes.unwrap_or(model_bytes);
     let address = model.bind_addr;
-    let load_id = id.clone();
     let model = Mutex::new(model);
     let loader: Loader = Arc::new(move || {
         let (_, request) = model
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .load_request(crate::serve::model_open_events())?;
-        let started = Instant::now();
-        let result = request.load_served(draft.as_ref());
-        crate::serve::record_model_load(&load_id, started.elapsed(), result.is_ok());
-        Ok(result?.into_lease())
+        Ok(request.load_served(draft.as_ref())?.into_lease())
     });
     let residency = LocalResidency::start(
         ModelObject::try_new(id)?,

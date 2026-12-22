@@ -262,16 +262,6 @@ skippy manage --management-socket "$state_dir/control.sock" status
 | `manage … drain ID [--instance N] [--timeout-secs N]` | Stop new requests and wait for active requests and streams to release the model. The timeout defaults to 30 seconds and accepts 0–86,400. An expired deadline requests cancellation and the model can still be draining. |
 | `manage … unload ID [--instance N]` | Request immediate cancellation and release once the model is idle. For `drain` and `unload`, use the instance ID from `status` to guard against operating on a replacement model. |
 
-## `analytics`
-
-| Subcommand | Meaning |
-| --- | --- |
-| `status` | Show whether this process reports anonymous usage and why. |
-| `enable` | Save an enabled preference. Effective reporting still depends on the project key and process settings. |
-| `disable` | Save an opt-out across restarts and upgrades. |
-
-See [Anonymous analytics](/configuration/analytics/) for precedence and the data collected.
-
 ## `plan-split`
 
 This example uses a local `model.gguf` with a release-certified split recipe

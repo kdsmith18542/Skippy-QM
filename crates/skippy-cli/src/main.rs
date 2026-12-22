@@ -1,4 +1,3 @@
-mod analytics;
 mod cli;
 mod conversion;
 mod disk_cache;
@@ -123,14 +122,7 @@ async fn run_main(
     for warning in startup_warnings {
         skippy_commands::console::status(&warning)?;
     }
-    analytics::init(&cli.command);
-    let family = analytics::family(&cli.command);
-    let result = run_command(cli, native_logs).await;
-    if !matches!(family, "serve" | "analytics" | "tune_trial") {
-        analytics::record_command(family, result.is_ok());
-    }
-    skippy_analytics::shutdown().await;
-    result
+    run_command(cli, native_logs).await
 }
 
 async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostics>) -> Result<()> {
@@ -175,7 +167,6 @@ async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostic
             .await?
         }
         Command::Serve(args) => {
-            let session = analytics::ServeSession::start(args.stage_transport.is_some());
             #[cfg(feature = "dynamic-native-runtime")]
             let needs_native_runtime = !args.print_effective_config || args.public.config.is_none();
             let prepare_native = async {
@@ -186,7 +177,6 @@ async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostic
                 Ok(())
             };
             let served = serve::run(*args, prepare_native).await;
-            session.finish(served.is_ok());
             skippy_serving::telemetry::finish_process_telemetry();
             served
         }
@@ -210,7 +200,6 @@ async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostic
         Command::ExampleConfig => {
             skippy_commands::console::write_json(&skippy_config::example_config())
         }
-        Command::Analytics { command } => analytics::run(command),
     }
 }
 

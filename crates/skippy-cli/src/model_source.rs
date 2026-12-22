@@ -32,7 +32,6 @@ pub(crate) async fn resolve(args: &mut ServeOpenAiArgs) -> Result<()> {
                 })
             })
             .flatten();
-        let catalog_name = catalog_model.as_ref().map(|entry| entry.name.clone());
         let (path, downloaded_projector) = if let Some(local_path) = existing {
             console::status("📂 Using cached model")?;
             (local_path, None)
@@ -61,18 +60,6 @@ pub(crate) async fn resolve(args: &mut ServeOpenAiArgs) -> Result<()> {
         }
         if !Path::new(model).exists() {
             args.model_id.get_or_insert_with(|| model.to_owned());
-        }
-        // Only a catalog entry is named on analytics events, by its catalog
-        // name, whatever the model is served as. Anything else stays
-        // `redacted`.
-        if let (Some(catalog_name), Some(served)) = (catalog_name, args.model_id.as_deref()) {
-            skippy_analytics::models::register(
-                served,
-                skippy_analytics::models::ModelIdentity {
-                    model: skippy_analytics::Label::sanitize_or_redact(&catalog_name),
-                    ..skippy_analytics::models::ModelIdentity::redacted()
-                },
-            );
         }
     }
     Ok(())

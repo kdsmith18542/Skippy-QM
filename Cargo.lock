@@ -5852,26 +5852,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "skippy-analytics"
-version = "0.80.18"
-dependencies = [
- "anyhow",
- "chrono",
- "dirs 7.0.0",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "skippy-hardware-profile",
- "skippy-native-runtime",
- "skippy-runtime",
- "skippy-serving",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "skippy-ane"
 version = "0.80.18"
 dependencies = [
@@ -5959,7 +5939,6 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "skippy-analytics",
  "skippy-api",
  "skippy-cache",
  "skippy-commands",
@@ -7186,7 +7165,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

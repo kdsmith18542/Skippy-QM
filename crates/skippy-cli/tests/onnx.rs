@@ -14,8 +14,7 @@ fn skippy(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_skippy"));
     command
         .current_dir(root)
-        .env("HF_HUB_CACHE", root.join("hub"))
-        .env("SKIPPY_ANALYTICS", "0");
+        .env("HF_HUB_CACHE", root.join("hub"));
     command
 }
 
