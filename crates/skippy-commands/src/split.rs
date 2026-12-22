@@ -12,6 +12,10 @@ pub struct PlanSplitCommand {
     pub ctx_size: u32,
     pub lanes: u32,
     pub n_gpu_layers: i32,
+    /// First layer of every stage after the first; empty balances the split.
+    pub split_at: Vec<u32>,
+    /// Run identity shared by separately planned stages; None picks one.
+    pub run_id: Option<String>,
     /// New directory for stage configs and their admission descriptors; never overwritten.
     pub output_dir: PathBuf,
 }
@@ -48,7 +52,10 @@ fn validate(args: &PlanSplitCommand) -> Result<()> {
 
 pub fn run(args: PlanSplitCommand) -> Result<()> {
     validate(&args)?;
-    let run_id = format!("skippy-{}", uuid::Uuid::new_v4());
+    let run_id = args
+        .run_id
+        .clone()
+        .unwrap_or_else(|| format!("skippy-{}", uuid::Uuid::new_v4()));
     let plan = skippy_api::split_execution::plan_direct_gguf(
         &skippy_api::split_execution::SplitRequest {
             model_path: args.model_path,
@@ -66,7 +73,11 @@ pub fn run(args: PlanSplitCommand) -> Result<()> {
                     },
                 )
                 .collect(),
-            placement: skippy_api::split_execution::SplitPlacement::Balanced,
+            placement: if args.split_at.is_empty() {
+                skippy_api::split_execution::SplitPlacement::Balanced
+            } else {
+                skippy_api::split_execution::SplitPlacement::At(args.split_at)
+            },
             ctx_size: args.ctx_size,
             lanes: args.lanes,
             n_gpu_layers: args.n_gpu_layers,
@@ -136,6 +147,8 @@ mod tests {
             ctx_size: 512,
             lanes: 1,
             n_gpu_layers: 0,
+            split_at: Vec::new(),
+            run_id: None,
             output_dir: root.path().join("plan"),
         };
         assert!(
@@ -157,6 +170,8 @@ mod tests {
             ctx_size: 512,
             lanes: 1,
             n_gpu_layers: 0,
+            split_at: Vec::new(),
+            run_id: None,
             output_dir: root.path().join("plan"),
         };
         assert!(run(args).unwrap_err().to_string().contains("distinct"));

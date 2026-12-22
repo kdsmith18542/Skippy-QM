@@ -25,6 +25,9 @@ pub struct SplitWorker {
 pub enum SplitPlacement {
     /// Explicit endpoints and proportionate ranges, as used by plan-split.
     Balanced,
+    /// Explicit boundaries chosen by the caller: the first layer of every
+    /// stage after the first.
+    At(Vec<u32>),
     /// Explicit measured worker capacity with optional locked placements.
     Measured {
         input: Box<TopologyPlanningInput>,

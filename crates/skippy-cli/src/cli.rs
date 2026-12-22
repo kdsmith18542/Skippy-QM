@@ -507,6 +507,12 @@ pub struct PlanSplitArgs {
     pub lanes: u32,
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     pub n_gpu_layers: i32,
+    /// First layer of each stage after the first, one per extra worker. Omit to balance.
+    #[arg(long = "split-at")]
+    pub split_at: Vec<u32>,
+    /// Run identity shared by stages planned separately.
+    #[arg(long)]
+    pub run_id: Option<String>,
     /// New directory for stage configs and their admission descriptors; never overwritten.
     #[arg(long)]
     pub output_dir: PathBuf,
@@ -551,6 +557,8 @@ impl From<PlanSplitArgs> for skippy_commands::split::PlanSplitCommand {
             ctx_size: args.ctx_size,
             lanes: args.lanes,
             n_gpu_layers: args.n_gpu_layers,
+            split_at: args.split_at,
+            run_id: args.run_id,
             output_dir: args.output_dir,
         }
     }

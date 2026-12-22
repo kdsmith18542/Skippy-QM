@@ -86,11 +86,18 @@ fn topology_for(
         family: infer_family_capability(model_id, identity.layer_count, identity.activation_width),
         policy: PlannerPolicy::default(),
     };
-    let SplitPlacement::Measured { input, locked } = &args.placement else {
-        return Ok(plan_balanced_accepted_contiguous(
-            &request,
-            request.nodes.len(),
-        )?);
+    let (input, locked) = match &args.placement {
+        SplitPlacement::Balanced => {
+            return Ok(plan_balanced_accepted_contiguous(
+                &request,
+                request.nodes.len(),
+            )?);
+        }
+        SplitPlacement::At(splits) => {
+            check_split_points(splits, identity.layer_count, request.nodes.len())?;
+            return accepted_topology(&request, splits);
+        }
+        SplitPlacement::Measured { input, locked } => (input, locked),
     };
     ensure!(
         args.expected_manifest_sha256.is_some(),
@@ -142,15 +149,38 @@ fn topology_for(
         .skip(1)
         .map(|stage| stage.layer_start)
         .collect();
-    let topology = plan_contiguous_with_splits(&request, &splits)?;
+    accepted_topology(&request, &splits)
+}
+
+fn accepted_topology(request: &TopologyPlanRequest, splits: &[u32]) -> Result<TopologyPlan> {
+    let topology = plan_contiguous_with_splits(request, splits)?;
     ensure!(
         topology
             .boundaries
             .iter()
             .all(|boundary| boundary.decision == BoundaryDecision::Accepted),
-        "measured ranges cross an incompatible stage boundary"
+        "requested ranges cross an incompatible stage boundary"
     );
     Ok(topology)
+}
+
+/// One boundary between each pair of workers, rising, inside the model.
+fn check_split_points(splits: &[u32], layers: u32, workers: usize) -> Result<()> {
+    ensure!(
+        splits.len() + 1 == workers,
+        "{workers} workers need {} split points, got {}",
+        workers - 1,
+        splits.len()
+    );
+    let mut previous = 0;
+    for &split in splits {
+        ensure!(
+            split > previous && split < layers,
+            "split points must rise strictly between 0 and {layers}"
+        );
+        previous = split;
+    }
+    Ok(())
 }
 
 fn realize_configs(
@@ -287,6 +317,24 @@ fn validate_frontiers(admissions: &[skippy_protocol::StageAdmissionDescriptor]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_points_must_match_the_workers_and_the_model() {
+        assert!(check_split_points(&[5, 11], 16, 3).is_ok());
+        for (splits, workers) in [
+            (&[5][..], 3),
+            (&[5, 5], 3),
+            (&[11, 5], 3),
+            (&[0, 5], 3),
+            (&[5, 16], 3),
+        ] {
+            assert!(
+                check_split_points(splits, 16, workers).is_err(),
+                "{splits:?}"
+            );
+        }
+    }
+
     #[test]
     fn split_publication_rejects_a_neighbor_binding_mismatch() {
         use skippy_protocol::{StageAdmissionDescriptor, StageAdmissionProfile};
