@@ -9,8 +9,6 @@ use std::env;
 pub const ENV_ANALYTICS: &str = "SKIPPY_ANALYTICS";
 /// The cross-vendor opt-out convention (<https://consoledonottrack.com>).
 pub const ENV_DO_NOT_TRACK: &str = "DO_NOT_TRACK";
-/// Runtime override for the ingestion project key.
-pub const ENV_POSTHOG_KEY: &str = "SKIPPY_POSTHOG_KEY";
 /// Runtime override for the ingestion host, for self-hosted PostHog.
 pub const ENV_POSTHOG_HOST: &str = "SKIPPY_POSTHOG_HOST";
 /// Marks this machine's events as the maintainers' own traffic (lab nodes,
@@ -20,12 +18,6 @@ pub const ENV_ANALYTICS_INTERNAL: &str = "SKIPPY_ANALYTICS_INTERNAL";
 
 /// Default ingestion host. PostHog US cloud.
 pub const DEFAULT_POSTHOG_HOST: &str = "https://us.i.posthog.com";
-
-/// The project key baked in at release build time.
-///
-/// Absent in source and development builds, which is deliberate: a build that
-/// was not produced by the release pipeline reports nothing at all.
-const BUILT_IN_POSTHOG_KEY: Option<&str> = option_env!("SKIPPY_POSTHOG_KEY");
 
 /// Why analytics is on or off.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,9 +62,7 @@ impl Disposition {
             Self::DisabledConfigUnreadable => {
                 "disabled: the recorded preference could not be read, so it is unknown"
             }
-            Self::DisabledNoKey => {
-                "disabled: no analytics key is available (none compiled in, and SKIPPY_POSTHOG_KEY is unset or empty)"
-            }
+            Self::DisabledNoKey => "disabled: this build has no analytics key and reports nothing",
             Self::DisabledInCi => "disabled: continuous integration environment detected",
         }
     }
@@ -155,19 +145,14 @@ impl ConsentInputs {
     }
 }
 
-/// The ingestion project key, preferring the runtime override.
+/// The ingestion project key: always absent.
+///
+/// This fork reports no analytics. No key is compiled in and none is read from
+/// the environment, so the standalone binary and embedding hosts alike never
+/// start a reporter.
 #[must_use]
 pub fn project_key() -> Option<String> {
-    if let Ok(key) = env::var(ENV_POSTHOG_KEY) {
-        let key = key.trim().to_owned();
-        if !key.is_empty() {
-            return Some(key);
-        }
-    }
-    BUILT_IN_POSTHOG_KEY
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-        .map(str::to_owned)
+    None
 }
 
 /// Normalize a configured ingestion host, or `None` when nothing is left of it.

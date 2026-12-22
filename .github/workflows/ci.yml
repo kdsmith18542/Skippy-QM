@@ -152,7 +152,6 @@ env:
   SKIPPY_ARTIFACT_SCOPE: ${{ inputs.artifact_scope || 'ci' }}
   # Release builds report anonymous usage; every other build is keyless and
   # reports nothing. The key is a public ingestion token, not a secret.
-  SKIPPY_POSTHOG_KEY: ${{ inputs.artifact_scope == 'release' && vars.SKIPPY_POSTHOG_KEY || '' }}
 jobs:
   pr_image_builds:
     permissions:

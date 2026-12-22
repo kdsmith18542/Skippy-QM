@@ -1,5 +1,9 @@
 # skippy-analytics
 
+> **In this fork, reporting is removed.** `project_key()` always returns
+> `None`: no key is compiled in and `SKIPPY_POSTHOG_KEY` is ignored, so
+> nothing is ever sent. The rest of this file describes the upstream crate.
+
 Anonymous, opt-out product analytics for Skippy. This is the only crate in
 the workspace that reports anything to a vendor, which keeps the full
 reported surface reviewable in one sitting. The user-facing description is

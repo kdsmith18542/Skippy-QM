@@ -21,8 +21,8 @@
 //!   `String`. Text only enters through [`Label::sanitize`], whose grammar
 //!   rejects paths, prose, and anything over-long. A prompt cannot reach the
 //!   wire through this API even by mistake.
-//! - **No key, no reporting.** The project key is compiled in by the release
-//!   pipeline. Source and development builds have none and are inert.
+//! - **No key, no reporting.** This fork has no project key and reads none,
+//!   so every build is inert.
 //! - **Never load-bearing.** Capture is non-blocking, delivery is best
 //!   effort, and no failure here changes a command's behavior or exit code.
 //! - **Anonymous by construction.** The identifier is a random UUID with no
@@ -45,8 +45,7 @@ mod version_state;
 pub use build_info::BUILD_VERSION;
 pub use consent::{
     ConfigPreference, ConsentInputs, DEFAULT_POSTHOG_HOST, Disposition, ENV_ANALYTICS,
-    ENV_ANALYTICS_INTERNAL, ENV_DO_NOT_TRACK, ENV_POSTHOG_HOST, ENV_POSTHOG_KEY, ingestion_host,
-    project_key,
+    ENV_ANALYTICS_INTERNAL, ENV_DO_NOT_TRACK, ENV_POSTHOG_HOST, ingestion_host, project_key,
 };
 pub use event::{Event, Label, Properties, Value, bucket_count, bucket_duration_secs, gigabytes};
 pub use install_id::{INSTALL_ID_FILE, InstallId, load, load_or_create, state_dir};
