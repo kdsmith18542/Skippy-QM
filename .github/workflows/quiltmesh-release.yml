@@ -40,6 +40,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The CUDA image ships NCCL, which the packager does not allow in a
+      # bundle. It only speeds up multi-GPU use.
+      - name: Leave out NCCL
+        if: matrix.variant == 'cuda'
+        run: apt-get remove -y --allow-change-held-packages libnccl-dev
       - name: Install the Vulkan SDK
         if: matrix.variant == 'vulkan'
         run: python3 scripts/ci-vulkan-sdk.py 1.4.328.1
