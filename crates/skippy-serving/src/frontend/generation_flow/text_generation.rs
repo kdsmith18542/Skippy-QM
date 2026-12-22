@@ -1,3 +1,4 @@
+use crate::frontend::generation::validate_prompt_token_ids;
 use crate::frontend::generation::{
     EmbeddedStageZeroGeneration, GenAiOperation, GenAiUsage, GeneratedText, GenerationTokenLimit,
     InferenceBackendMode, InferenceGenerationIds, LocalGeneration, PhaseTimer,
@@ -26,7 +27,16 @@ impl StageOpenAiBackend {
     ) -> InferenceResult<PreparedTextPrompt> {
         let tokenize_timer = PhaseTimer::start();
         let tokenizing = self.enter_openai_phase(&tokenize_timer);
-        let token_ids = self.tokenize(&prompt.text)?;
+        let token_ids = match &prompt.token_ids {
+            Some(ids) => {
+                let vocabulary_size = self.model_reader().vocabulary_size().map_err(|error| {
+                    InferenceError::backend(format!("read vocabulary: {error:#}"))
+                })?;
+                validate_prompt_token_ids(ids, vocabulary_size)?;
+                ids.clone()
+            }
+            None => self.tokenize(&prompt.text)?,
+        };
         drop(tokenizing);
         let mut tokenize_attrs = self.openai_attrs(ids);
         tokenize_attrs.insert(
@@ -114,6 +124,7 @@ impl StageOpenAiBackend {
             }
             let mut collector =
                 TextGenerationCollector::new(self.model_reader(), stop_values, on_text_chunk)?
+                    .with_token_feed(prompt.token_feed.clone())
                     .with_reported_stops(reported_stop_count(stop))
                     .with_ignore_eos(sampling.ignore_eos);
             let cache_stats = self.generate_encoder_decoder_tokens(
@@ -165,6 +176,7 @@ impl StageOpenAiBackend {
         let emulation_active = emulation_generation_active(hook_request.as_ref(), &prompt);
         let mut collector =
             TextGenerationCollector::new(self.model_reader(), stop_values, on_text_chunk)?
+                .with_token_feed(prompt.token_feed.clone())
                 .with_reported_stops(reported_stop_count(stop))
                 .with_emulation_stop(emulation_active)
                 .with_ignore_eos(sampling.ignore_eos);

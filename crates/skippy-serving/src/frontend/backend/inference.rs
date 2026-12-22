@@ -372,7 +372,7 @@ impl InferenceBackend for StageOpenAiBackend {
             let max_tokens =
                 GenerationTokenLimit::from_request(request.max_tokens, self.default_max_tokens);
             let prompt_timer = PhaseTimer::start();
-            let prompt = PreparedGenerationPrompt::text(request.prompt.text_lossy());
+            let prompt = PreparedGenerationPrompt::completion(&request.prompt);
             let mut prompt_attrs = self.openai_attrs(&ids);
             prompt_attrs.insert(
                 "llama_stage.openai_operation".to_string(),
@@ -396,6 +396,11 @@ impl InferenceBackend for StageOpenAiBackend {
             );
             self.emit_openai_phase("stage.openai_prompt_prepare", prompt_timer, prompt_attrs);
             let mut completion_guard = self.admit_prepared_completion(&request, &context).await?;
+            let prompt_token_ids = match (&request.return_token_ids, &prompt.token_ids) {
+                (Some(true), Some(ids)) => Some(ids.clone()),
+                (Some(true), None) => Some(self.tokenize(&prompt.text)?),
+                _ => None,
+            };
             let output = self
                 .run_generation(
                     prompt,
@@ -416,7 +421,13 @@ impl InferenceBackend for StageOpenAiBackend {
                 guard.finish("completed");
             }
             let response_timer = PhaseTimer::start();
-            let response = completion_response_from_generated_text(request.model, &output);
+            let mut response = completion_response_from_generated_text(request.model, &output);
+            if request.return_token_ids == Some(true) {
+                response.prompt_token_ids = prompt_token_ids;
+                if let Some(choice) = response.choices.first_mut() {
+                    choice.token_ids = Some(output.completion_token_ids.clone());
+                }
+            }
             let mut response_attrs = self.openai_attrs(&ids);
             response_attrs.insert(
                 "llama_stage.openai_operation".to_string(),
@@ -483,7 +494,10 @@ impl InferenceBackend for StageOpenAiBackend {
                 GenerationTokenLimit::from_request(request.max_tokens, self.default_max_tokens);
             let model = request.model.clone();
             let prompt_timer = PhaseTimer::start();
-            let prompt = PreparedGenerationPrompt::text(request.prompt.text_lossy());
+            let mut prompt = PreparedGenerationPrompt::completion(&request.prompt);
+            if request.return_token_ids == Some(true) {
+                prompt.token_feed = Some(Default::default());
+            }
             let mut prompt_attrs = self.openai_attrs(&ids);
             prompt_attrs.insert(
                 "llama_stage.openai_operation".to_string(),

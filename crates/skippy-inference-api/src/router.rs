@@ -1128,6 +1128,11 @@ async fn completions_fan_out(
             usage: Usage::new(0, 0),
             timings: response.timings.clone(),
             receipt: response.receipt.clone(),
+            // One list cannot describe several prompts.
+            prompt_token_ids: response
+                .prompt_token_ids
+                .clone()
+                .filter(|_| prompts.len() == 1),
         });
     }
     usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);

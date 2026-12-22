@@ -37,6 +37,9 @@ pub struct CompletionRequest {
     pub prompt_cache_key: Option<String>,
     pub prompt_cache_retention: Option<PromptCacheRetention>,
     pub stream_options: Option<StreamOptions>,
+    /// Also report token IDs: `prompt_token_ids` on the response and
+    /// `token_ids` on each choice.
+    pub return_token_ids: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -213,6 +216,8 @@ pub struct CompletionResponse {
     /// `x-receipt-client-key` and the serving node issues receipts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_token_ids: Option<Vec<i32>>,
 }
 
 impl CompletionResponse {
@@ -235,11 +240,13 @@ impl CompletionResponse {
                 text: text.into(),
                 index: 0,
                 logprobs: None,
+                token_ids: None,
                 finish_reason: Some(finish_reason),
             }],
             usage,
             timings: None,
             receipt: None,
+            prompt_token_ids: None,
         }
     }
 
@@ -283,6 +290,8 @@ pub struct CompletionChoice {
     pub index: u32,
     pub logprobs: Option<Value>,
     pub finish_reason: Option<FinishReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_ids: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -313,12 +322,22 @@ impl CompletionChunk {
                 text: text.into(),
                 index: 0,
                 logprobs: None,
+                token_ids: None,
                 finish_reason: None,
             }],
             usage: None,
             timings: None,
             receipt: None,
         }
+    }
+
+    /// A chunk carrying only the IDs of newly generated tokens.
+    pub fn token_ids(model: impl Into<String>, token_ids: Vec<i32>) -> Self {
+        let mut chunk = Self::delta(model, "");
+        if let Some(choice) = chunk.choices.first_mut() {
+            choice.token_ids = Some(token_ids);
+        }
+        chunk
     }
 
     pub fn done(model: impl Into<String>) -> Self {
@@ -335,6 +354,7 @@ impl CompletionChunk {
                 text: String::new(),
                 index: 0,
                 logprobs: None,
+                token_ids: None,
                 finish_reason: Some(finish_reason),
             }],
             usage: None,
@@ -374,4 +394,32 @@ pub struct CompletionChunkChoice {
     pub index: u32,
     pub logprobs: Option<Value>,
     pub finish_reason: Option<FinishReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_ids: Option<Vec<i32>>,
+}
+
+#[cfg(test)]
+mod token_id_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn token_ids_are_only_serialized_when_set() {
+        let request: CompletionRequest = serde_json::from_value(
+            json!({"model": "m", "prompt": [1, 2], "return_token_ids": true}),
+        )
+        .unwrap();
+        assert_eq!(request.return_token_ids, Some(true));
+        assert_eq!(request.prompt, CompletionPrompt::Tokens(vec![1, 2]));
+
+        let plain = CompletionResponse::new("m", "t", Usage::new(1, 1));
+        let value = serde_json::to_value(&plain).unwrap();
+        assert!(value.get("prompt_token_ids").is_none());
+        assert!(value["choices"][0].get("token_ids").is_none());
+
+        let chunk = CompletionChunk::token_ids("m", vec![7, 8]);
+        let value = serde_json::to_value(&chunk).unwrap();
+        assert_eq!(value["choices"][0]["token_ids"], json!([7, 8]));
+        assert_eq!(value["choices"][0]["text"], json!(""));
+    }
 }

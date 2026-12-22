@@ -458,6 +458,7 @@ pub(in crate::frontend) struct GeneratedText {
     pub(in crate::frontend) restore_ms: f64,
     pub(in crate::frontend) split_prefix_cache: Option<SplitPrefixCacheStats>,
     pub(in crate::frontend) text: String,
+    pub(in crate::frontend) completion_token_ids: Vec<i32>,
     pub(in crate::frontend) finish_reason: FinishReason,
     /// The request stop sequence that ended generation, when one did.
     pub(in crate::frontend) stop_sequence: Option<String>,
@@ -756,6 +757,7 @@ mod tests {
             restore_ms: 0.0,
             split_prefix_cache: None,
             text: "ok".to_string(),
+            completion_token_ids: Vec::new(),
             finish_reason: FinishReason::Stop,
             stop_sequence: None,
             detokenize_ms: 0.0,

@@ -41,6 +41,7 @@ use crate::frontend::generation::generation_event_to_completion_chunk;
 use crate::frontend::generation::generation_event_to_inference_event;
 use crate::frontend::generation::generation_queue_timeout_error;
 use crate::frontend::generation::generation_response_from_generated_text;
+use crate::frontend::generation::take_token_ids;
 use crate::frontend::generation::template_exposes_reasoning;
 use crate::frontend::generation::{generation_ids, run_blocking_generation_worker};
 use crate::frontend::request::{
@@ -1231,6 +1232,7 @@ impl StageOpenAiBackend {
             } else {
                 None
             };
+        let token_feed = prompt.token_feed.clone();
         task::spawn_blocking(crate::telemetry::trace_context::propagate(move || {
             let _session_permit = session_permit;
             let _permit = permit;
@@ -1248,6 +1250,11 @@ impl StageOpenAiBackend {
                 |chunk| {
                     if context.is_cancelled() {
                         return Err(InferenceError::backend("stream receiver cancelled"));
+                    }
+                    if let Some(ids) = token_feed.as_ref().map(take_token_ids)
+                        && !ids.is_empty()
+                    {
+                        sender.send(Ok(GenerationStreamEvent::TokenIds(ids)), &context)?;
                     }
                     let events = if let Some(parser) = chat_stream_parser.as_mut() {
                         parser.push_delta(chunk)?

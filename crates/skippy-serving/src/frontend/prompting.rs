@@ -193,6 +193,8 @@ impl StageOpenAiBackend {
                 recurrent_cache_prefix_text,
                 recurrent_system_prefix_text,
                 shape,
+                token_ids: None,
+                token_feed: None,
             });
         }
 
@@ -218,6 +220,8 @@ impl StageOpenAiBackend {
             recurrent_cache_prefix_text,
             recurrent_system_prefix_text,
             shape,
+            token_ids: None,
+            token_feed: None,
         })
     }
 

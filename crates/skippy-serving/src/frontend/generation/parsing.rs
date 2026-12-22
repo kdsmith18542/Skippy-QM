@@ -145,9 +145,21 @@ pub(in crate::frontend) struct PreparedGenerationPrompt {
     pub(in crate::frontend) recurrent_system_prefix_text: Option<String>,
     /// The request's coarse shape, for the generation-stats observer.
     pub(in crate::frontend) shape: crate::generation_stats::RequestShape,
+    /// Prompt IDs the caller supplied; used instead of tokenizing `text`.
+    pub(in crate::frontend) token_ids: Option<Vec<i32>>,
+    /// Receives the ID of each generated token, when the caller asked.
+    pub(in crate::frontend) token_feed: Option<crate::frontend::generation::TokenFeed>,
 }
 
 impl PreparedGenerationPrompt {
+    pub(in crate::frontend) fn completion(prompt: &skippy_inference_api::CompletionPrompt) -> Self {
+        let mut prepared = Self::text(prompt.text_lossy());
+        if let skippy_inference_api::CompletionPrompt::Tokens(ids) = prompt {
+            prepared.token_ids = Some(ids.clone());
+        }
+        prepared
+    }
+
     pub(in crate::frontend) fn text(text: String) -> Self {
         Self {
             text,
@@ -156,6 +168,8 @@ impl PreparedGenerationPrompt {
             recurrent_cache_prefix_text: None,
             recurrent_system_prefix_text: None,
             shape: crate::generation_stats::RequestShape::default(),
+            token_ids: None,
+            token_feed: None,
         }
     }
 

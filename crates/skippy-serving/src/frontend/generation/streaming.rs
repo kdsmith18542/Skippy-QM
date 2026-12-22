@@ -37,6 +37,8 @@ pub(in crate::frontend) type GenerationStream = std::pin::Pin<
 
 pub(in crate::frontend) enum GenerationStreamEvent {
     Delta(String),
+    /// IDs of tokens generated since the previous event of this kind.
+    TokenIds(Vec<i32>),
     ReasoningDelta(String),
     ToolCalls(Value),
     Usage(Usage, Option<BTreeMap<String, Value>>),
@@ -250,6 +252,8 @@ pub(in crate::frontend) fn generation_event_to_inference_event(
 ) -> InferenceResult<GenerationEvent> {
     match event? {
         GenerationStreamEvent::Delta(delta) => Ok(GenerationEvent::delta(model.to_string(), delta)),
+        // Only completions ask for token IDs.
+        GenerationStreamEvent::TokenIds(_) => Ok(GenerationEvent::delta(model.to_string(), "")),
         GenerationStreamEvent::ReasoningDelta(delta) => Ok(GenerationEvent {
             id: skippy_inference_api::completion_id("chatcmpl"),
             created: skippy_inference_api::now_unix_secs(),
@@ -312,6 +316,9 @@ pub(in crate::frontend) fn generation_event_to_completion_chunk(
 ) -> InferenceResult<CompletionChunk> {
     match event? {
         GenerationStreamEvent::Delta(delta) => Ok(CompletionChunk::delta(model.to_string(), delta)),
+        GenerationStreamEvent::TokenIds(ids) => {
+            Ok(CompletionChunk::token_ids(model.to_string(), ids))
+        }
         GenerationStreamEvent::ReasoningDelta(_) => {
             Ok(CompletionChunk::delta(model.to_string(), ""))
         }
@@ -324,6 +331,36 @@ pub(in crate::frontend) fn generation_event_to_completion_chunk(
         GenerationStreamEvent::Done(reason, receipt, _) => {
             Ok(CompletionChunk::done_with_reason(model.to_string(), reason).with_receipt(receipt))
         }
+    }
+}
+
+/// Generated token IDs not yet sent to the caller.
+pub(in crate::frontend) type TokenFeed = std::sync::Arc<std::sync::Mutex<Vec<i32>>>;
+
+pub(in crate::frontend) fn take_token_ids(feed: &TokenFeed) -> Vec<i32> {
+    std::mem::take(
+        &mut *feed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// Refuse caller-supplied prompt IDs the vocabulary lookup cannot index.
+pub(in crate::frontend) fn validate_prompt_token_ids(
+    ids: &[i32],
+    vocabulary_size: usize,
+) -> InferenceResult<()> {
+    if ids.is_empty() {
+        return Err(InferenceError::invalid_request("prompt is required"));
+    }
+    match ids
+        .iter()
+        .find(|id| usize::try_from(**id).map_or(true, |id| id >= vocabulary_size))
+    {
+        Some(id) => Err(InferenceError::invalid_request(format!(
+            "token id {id} is outside the vocabulary of {vocabulary_size} tokens"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -392,6 +429,7 @@ where
     /// template stops and are never reported as a matched stop sequence.
     reported_stop_count: usize,
     matched_stop: Option<String>,
+    token_feed: Option<TokenFeed>,
 }
 
 impl<'a, F> TextGenerationCollector<'a, F>
@@ -439,6 +477,7 @@ where
             stopped: false,
             reported_stop_count: 0,
             matched_stop: None,
+            token_feed: None,
         })
     }
 
@@ -455,6 +494,12 @@ where
     /// own stop sequences) in the generated output.
     pub(in crate::frontend) fn with_reported_stops(mut self, count: usize) -> Self {
         self.reported_stop_count = count;
+        self
+    }
+
+    /// Report the ID of each emitted token on `feed`, ahead of its text.
+    pub(in crate::frontend) fn with_token_feed(mut self, feed: Option<TokenFeed>) -> Self {
+        self.token_feed = feed;
         self
     }
 
@@ -493,6 +538,11 @@ where
         }
         self.completion_tokens += 1;
         self.emitted_tokens.push(token);
+        if let Some(feed) = &self.token_feed {
+            feed.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(token);
+        }
         self.generated_text_bytes.extend_from_slice(piece);
         let valid_len = valid_utf8_prefix_len(&self.generated_text_bytes);
         if valid_len > 0 {
@@ -596,6 +646,7 @@ where
             activation_wire: cache_stats.activation_wire,
             generation_stats: None,
             receipt: cache_stats.receipt,
+            completion_token_ids: self.emitted_tokens,
         })
     }
 
@@ -771,5 +822,64 @@ mod tests {
             &reasoning.to_string(),
             false,
         ));
+    }
+}
+
+#[cfg(test)]
+mod token_id_tests {
+    use super::*;
+    use skippy_inference_api::CompletionPrompt;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn token_array_prompt_keeps_its_ids() {
+        let prompt = PreparedGenerationPrompt::completion(&CompletionPrompt::Tokens(vec![5, 6]));
+        assert_eq!(prompt.token_ids, Some(vec![5, 6]));
+        assert!(!prompt.text.is_empty());
+
+        let prompt = PreparedGenerationPrompt::completion(&CompletionPrompt::Text("hi".into()));
+        assert_eq!(prompt.token_ids, None);
+        assert_eq!(prompt.text, "hi");
+    }
+
+    #[test]
+    fn prompt_ids_outside_the_vocabulary_are_refused() {
+        assert!(validate_prompt_token_ids(&[0, 9], 10).is_ok());
+        assert!(validate_prompt_token_ids(&[10], 10).is_err());
+        assert!(validate_prompt_token_ids(&[-1], 10).is_err());
+        assert!(validate_prompt_token_ids(&[], 10).is_err());
+    }
+
+    #[test]
+    fn token_feed_receives_emitted_ids_before_their_text() {
+        let feed = TokenFeed::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (reader, log) = (feed.clone(), Arc::clone(&seen));
+        let mut collector =
+            TextGenerationCollector::without_model(vec!["END"], move |text: &str| {
+                log.lock()
+                    .unwrap()
+                    .push((text.to_string(), take_token_ids(&reader)));
+                Ok(())
+            })
+            .unwrap()
+            .with_token_feed(Some(feed.clone()));
+        collector.push_piece(1, b"abcdef").unwrap();
+        collector.push_piece(2, b"END").unwrap();
+        collector.push_piece(3, b"late").unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].1, vec![1]);
+        let mut all: Vec<i32> = seen.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        all.extend(take_token_ids(&feed));
+        assert_eq!(all, vec![1, 2]);
+    }
+
+    #[test]
+    fn token_id_event_becomes_a_completion_chunk() {
+        let chunk =
+            generation_event_to_completion_chunk(Ok(GenerationStreamEvent::TokenIds(vec![4])), "m")
+                .unwrap();
+        assert_eq!(chunk.choices[0].token_ids, Some(vec![4]));
     }
 }
