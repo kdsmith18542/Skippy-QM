@@ -447,6 +447,28 @@ deviceName         = AMD Radeon PRO W7900
     }
 
     #[test]
+    fn declared_vulkan_names_gpus_without_vulkaninfo() {
+        let labels = gpu_labels_from(
+            true,
+            |labels| labels.push("AMD Radeon".to_string()),
+            |_| panic!("ran vulkaninfo although Vulkan is declared"),
+        );
+        assert_eq!(labels, vec!["AMD Radeon".to_string()]);
+    }
+
+    #[test]
+    fn vulkaninfo_names_gpus_the_platform_does_not() {
+        for (declared, platform) in [(true, None), (false, Some("AMD Radeon"))] {
+            let labels = gpu_labels_from(
+                declared,
+                |labels| labels.extend(platform.map(str::to_string)),
+                |labels| labels.push("NVIDIA Tegra Orin".to_string()),
+            );
+            assert!(labels.contains(&"NVIDIA Tegra Orin".to_string()));
+        }
+    }
+
+    #[test]
     fn lspci_labels_ignore_nvidia_pci_bridges() {
         let output = "\
 0004:00:00.0 PCI bridge: NVIDIA Corporation Device 229c (rev a1)

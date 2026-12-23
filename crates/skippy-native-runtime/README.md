@@ -195,7 +195,9 @@ That check runs the host's Vulkan drivers inside the Skippy process, once per
 process, and gives up after 30 seconds. A driver that crashes there takes the
 process with it: `SKIPPY_VULKAN_AVAILABLE=0` skips the check (`vulkaninfo`
 still decides when it is installed). `SKIPPY_VULKAN_AVAILABLE=1` or
-`SKIPPY_VULKAN_API_VERSION` declare Vulkan available by hand.
+`SKIPPY_VULKAN_API_VERSION` declare Vulkan available by hand. With
+`SKIPPY_VULKAN_AVAILABLE=1`, `vulkaninfo` only runs to name GPUs when the
+platform's own tool, such as `lspci`, names none.
 
 ### CUDA toolkit vs driver
 

@@ -35,6 +35,12 @@ impl Declared {
     }
 }
 
+/// Whether the environment declares Vulkan available.
+pub(super) fn declared() -> bool {
+    let declared = std::env::var("SKIPPY_VULKAN_AVAILABLE").ok();
+    Declared::parse(declared.as_deref()) == Declared::Available
+}
+
 /// Whether Vulkan counts as available on this host.
 pub(super) fn available(api_version_declared: bool) -> bool {
     let declared = std::env::var("SKIPPY_VULKAN_AVAILABLE").ok();

@@ -63,10 +63,28 @@ pub(crate) fn parse_glibc_version(value: &str) -> Option<String> {
         minor.parse::<u32>().ok()?
     ))
 }
+
 pub(crate) fn gpu_labels() -> Vec<String> {
+    gpu_labels_from(
+        crate::vulkan::declared(),
+        append_platform_gpu_labels,
+        |labels| append_command_lines(labels, "vulkaninfo", &["--summary"]),
+    )
+}
+
+/// GPU names from the platform's own tool and from `vulkaninfo`, which starts
+/// every Vulkan driver. Where Vulkan is declared, `vulkaninfo` only runs when
+/// the platform names no GPU.
+pub(crate) fn gpu_labels_from(
+    vulkan_declared: bool,
+    platform: impl FnOnce(&mut Vec<String>),
+    vulkaninfo: impl FnOnce(&mut Vec<String>),
+) -> Vec<String> {
     let mut labels = Vec::new();
-    append_command_lines(&mut labels, "vulkaninfo", &["--summary"]);
-    append_platform_gpu_labels(&mut labels);
+    platform(&mut labels);
+    if !vulkan_declared || labels.is_empty() {
+        vulkaninfo(&mut labels);
+    }
     labels.sort();
     labels.dedup();
     labels
