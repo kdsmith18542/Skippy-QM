@@ -837,7 +837,6 @@ for library in "${runtime_libraries[@]}"; do
     library_paths+=("lib/$name")
 done
 linux_relocatable_library_paths=("${library_paths[@]}")
-add_x86_baseline_cpu_library
 
 build_gpu_benchmark_tool
 build_model_package_tool
@@ -919,6 +918,8 @@ if [[ "$runtime_os" == "windows" ]]; then
 fi
 
 collect_linux_cuda_dependencies
+# After the scan above, which takes a second copy of a library for a conflict.
+add_x86_baseline_cpu_library
 
 rewrite_macos_runtime_paths
 rewrite_linux_runtime_paths
