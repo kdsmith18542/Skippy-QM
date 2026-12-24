@@ -58,9 +58,6 @@ pub(in crate::frontend) struct PrefillTransportEstimate {
     pub(in crate::frontend) observations: u64,
 }
 
-/// Bounds the blocking ready handshake before the steady-state I/O deadline is
-/// installed on the persistent lane.
-pub(in crate::frontend) const LANE_READY_READ_TIMEOUT: Duration = Duration::from_secs(20);
 pub(in crate::frontend) const LANE_STEADY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl PersistentStageLanePool {
@@ -85,11 +82,11 @@ impl PersistentStageLanePool {
             capacity,
         });
         let timer = PhaseTimer::start();
+        // A downstream that accepts may still be loading its layers, so the
+        // ready handshake gets the configured startup wait as well.
+        let startup_wait = Duration::from_secs(pool.timeout_secs.max(1));
         for _ in 0..capacity {
-            let lane = pool.connect_lane(
-                Duration::from_secs(pool.timeout_secs),
-                LANE_READY_READ_TIMEOUT,
-            )?;
+            let lane = pool.connect_lane(startup_wait, startup_wait)?;
             pool.return_lane(lane);
         }
         let mut attrs = lifecycle_attrs(config);

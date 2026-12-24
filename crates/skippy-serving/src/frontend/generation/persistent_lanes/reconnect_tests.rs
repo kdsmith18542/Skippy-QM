@@ -126,3 +126,49 @@ fn checkout_replaces_a_remotely_closed_pooled_lane() {
     let decoded = server.join().unwrap();
     assert_eq!((decoded.request_id, decoded.session_id), (23, 29));
 }
+
+/// A downstream that accepts at once but is not ready is waited for as long as
+/// the pool's startup wait says, no longer and no shorter.
+#[test]
+fn startup_wait_bounds_the_ready_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = StageConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        downstream: Some(skippy_protocol::PeerConfig {
+            persistent_lane_marker: true,
+            stage_id: "stage-1".into(),
+            stage_index: 1,
+            endpoint: listener.local_addr().unwrap().to_string(),
+        }),
+        ..StageConfig::default()
+    };
+    let (finished, wait_for_pool) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (silent, _) = listener.accept().unwrap();
+        let _ = wait_for_pool.recv_timeout(Duration::from_secs(30));
+        drop(silent);
+    });
+    let telemetry = Telemetry::new(
+        None,
+        0,
+        config.clone(),
+        crate::telemetry::TelemetryLevel::Off,
+    );
+
+    let started = std::time::Instant::now();
+    let error = PersistentStageLanePool::new(&config, 1, 2, telemetry)
+        .err()
+        .expect("a silent downstream was taken as ready");
+    let waited = started.elapsed();
+    finished.send(()).unwrap();
+
+    assert!(
+        format!("{error:#}").contains("persistent downstream lane did not become ready"),
+        "{error:#}"
+    );
+    assert!(
+        (Duration::from_millis(1900)..Duration::from_secs(5)).contains(&waited),
+        "a 2 s startup wait took {waited:?}"
+    );
+    server.join().unwrap();
+}

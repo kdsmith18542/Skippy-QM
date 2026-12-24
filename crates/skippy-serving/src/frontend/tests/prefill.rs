@@ -323,7 +323,10 @@ fn persistent_lane_ready_handshake_times_out_for_silent_downstream() {
 
 #[test]
 fn steady_state_lane_reconnect_deadline_is_much_shorter_than_warmup() {
-    assert!(LANE_STEADY_CONNECT_TIMEOUT < LANE_READY_READ_TIMEOUT);
+    assert!(
+        LANE_STEADY_CONNECT_TIMEOUT
+            < Duration::from_secs(skippy_config::local_serving::DOWNSTREAM_CONNECT_TIMEOUT_SECS)
+    );
     assert!(LANE_STEADY_CONNECT_TIMEOUT <= Duration::from_secs(5));
 }
 

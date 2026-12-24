@@ -680,9 +680,9 @@ impl PredictionReturnSinks {
 /// COLD-establishes a fresh stage QUIC connection (up to ~10s) and the remote
 /// inbound handler then dials its local binary server. A 5s budget timed out
 /// during that cold setup (observed EAGAIN on a healthy ~26ms WAN split), even
-/// though the pooled forward lanes — which get a 20s initial connect budget and
-/// are then reused — succeeded on the same bridge. Matching the forward-lane
-/// budget lets the cold return path complete instead of failing to the slower
+/// though the pooled forward lanes — which get the longer startup wait and are
+/// then reused — succeeded on the same bridge. A 20s budget lets the cold
+/// return path complete instead of failing to the slower
 /// upstream-reply fallback.
 ///
 /// This is a *single bounded deadline*, not a retry budget: the sink is opened
