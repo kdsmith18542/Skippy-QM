@@ -1,5 +1,12 @@
 # Skippy
 
+> **QuiltMesh fork.** This branch is the pinned Skippy build used by
+> [QuiltMesh](https://github.com/kdsmith18542/quiltmesh) for donor stage
+> chains. It follows [Mesh-LLM/skippy](https://github.com/Mesh-LLM/skippy)
+> v0.80.18 and keeps the upstream Apache-2.0 license. Fork-specific changes
+> and issues belong in QuiltMesh; the guides below are upstream's and apply
+> except where noted.
+
 Skippy is an AI inference engine for local and distributed workloads. It is the inference engine that powers Mesh LLM.
 
 Built on llama.cpp, Skippy adds production-focused model and runtime management, OpenAI- and Anthropic-compatible APIs, explicit pipeline parallelism, multi-tier KV caching, memory-aware scheduling, and hardware-specific optimizations.
@@ -8,10 +15,9 @@ Skippy supports CPU inference and GPU acceleration through Metal, CUDA, ROCm, an
 
 ## About this fork
 
-This is the Skippy build used by [QuiltMesh](https://github.com/kdsmith18542/quiltmesh)
-for its donor stage chains. It follows
-[Mesh-LLM/skippy](https://github.com/Mesh-LLM/skippy) v0.80.18 on the
-`quiltmesh` branch and differs in these ways:
+Fork work is on the `quiltmesh` branch. Releases are tagged `qm-v0.80.18-N`
+and pinned by SHA-256 in QuiltMesh. This fork differs from upstream in these
+ways:
 
 - Usage analytics is removed: the `skippy-analytics` crate and the
   `skippy analytics` command. Skippy's own telemetry stays off unless an
@@ -19,11 +25,13 @@ for its donor stage chains. It follows
 - `serve` adds opt-in token ID input and output for stage 0.
 - `plan-split` accepts `--split-at` and `--run-id`, so the caller chooses the
   layer ranges.
+- Hardware profiling skips `vulkaninfo` when Vulkan is declared explicitly, so
+  stage workers do not require the Vulkan CLI tools.
 
 Releases are Linux x86_64 builds for CPU, Vulkan and CUDA 12 (GTX 10 through
-RTX 50), made by
-[`quiltmesh-release.yml`](.github/workflows/quiltmesh-release.yml). The guides
-below are upstream's and may mention its releases and infrastructure.
+RTX 50, without NCCL), made by
+[`quiltmesh-release.yml`](.github/workflows/quiltmesh-release.yml). Windows,
+macOS and ROCm builds remain upstream's.
 
 ## Build and run
 
