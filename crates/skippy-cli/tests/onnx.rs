@@ -1,3 +1,5 @@
+#![cfg(feature = "onnx")]
+
 use std::{path::Path, process::Command};
 
 use serde_json::Value;

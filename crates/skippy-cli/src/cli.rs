@@ -70,9 +70,11 @@ pub enum Command {
     Serve(Box<ServeCommandArgs>),
     /// Run an inference listener with local model lifecycle controls.
     #[cfg(unix)]
+    #[cfg(feature = "onnx")]
     ServeManaged(crate::managed::ServerArgs),
     /// Operate a running server over its private Unix control socket.
     #[cfg(unix)]
+    #[cfg(feature = "onnx")]
     Manage(crate::managed::ClientArgs),
     /// Benchmark candidate settings in isolated local model trials.
     Tune(crate::tuning::TuneArgs),
@@ -267,15 +269,19 @@ pub struct ServeOpenAiArgs {
     #[arg(long, conflicts_with = "config")]
     pub model_path: Option<PathBuf>,
     /// Select auto (default), cpu, or ane for a local ONNX model bundle.
+    #[cfg(feature = "onnx")]
     #[arg(long)]
     pub onnx_device: Option<skippy_onnx::execution::DeviceSelection>,
     /// Enable Indra math recognition when the ONNX bundle includes its math graphs.
+    #[cfg(feature = "onnx")]
     #[arg(long)]
     pub onnx_math: bool,
     /// Task-specific request defaults for an ONNX model (JSON object).
+    #[cfg(feature = "onnx")]
     #[arg(long)]
     pub onnx_request_defaults: Option<String>,
     /// Optional Pdfium dynamic library for ONNX document input.
+    #[cfg(feature = "onnx")]
     #[arg(long)]
     pub onnx_pdfium_library: Option<PathBuf>,
     /// Defer native loading until a request arrives.

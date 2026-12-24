@@ -7,10 +7,15 @@ mod kv_cache;
 mod local_model;
 mod local_resource_planning;
 #[cfg(unix)]
+#[cfg(feature = "onnx")]
 mod managed;
 mod model_source;
 mod multi_model;
 mod native_logging;
+#[cfg(feature = "onnx")]
+mod onnx;
+#[cfg(not(feature = "onnx"))]
+#[path = "onnx_disabled.rs"]
 mod onnx;
 mod receipts;
 mod residency;
@@ -181,8 +186,10 @@ async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostic
             served
         }
         #[cfg(unix)]
+        #[cfg(feature = "onnx")]
         Command::ServeManaged(args) => managed::serve(args, native_options).await,
         #[cfg(unix)]
+        #[cfg(feature = "onnx")]
         Command::Manage(args) => managed::manage(args).await,
         Command::Tune(args) => tuning::run(args).await,
         Command::TuneTrial { input } => tuning::run_trial(input).await,

@@ -41,7 +41,7 @@ pub(crate) async fn resolve(args: &mut ServeOpenAiArgs) -> Result<()> {
                 skippy_commands::models::download_model(&cache, model, None, None).await?;
             (downloaded.load_path, downloaded.projector_path)
         };
-        let is_onnx = skippy_onnx::model::ModelBundle::from_path(&path).is_some();
+        let is_onnx = crate::onnx::is_bundle(&path);
         args.model_path = Some(path);
         if args.mmproj.is_none() {
             args.mmproj = downloaded_projector;

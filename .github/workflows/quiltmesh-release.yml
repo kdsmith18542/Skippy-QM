@@ -55,7 +55,8 @@ jobs:
           git config --global user.name ci
           git config --global user.email ci@localhost
           rustup show
-          cargo build --release --locked -p skippy-cli --features dynamic-native-runtime
+          cargo build --release --locked -p skippy-cli \
+            --no-default-features --features trace,dynamic-native-runtime
           bundle="skippy-${GITHUB_REF_NAME}-linux-x86_64-${{ matrix.variant }}"
           scripts/package-native-runtime.sh --build --backend "${{ matrix.variant }}" \
             --no-model-package-tool --out "stage/$bundle/native-runtimes"

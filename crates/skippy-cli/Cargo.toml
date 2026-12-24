@@ -12,7 +12,9 @@ name = "skippy"
 path = "src/main.rs"
 
 [features]
-default = ["trace"]
+default = ["trace", "onnx"]
+# ONNX Runtime is linked in and needs AVX before main() runs.
+onnx = ["dep:skippy-onnx", "skippy-api/onnx"]
 trace = [
     "skippy-api/trace",
     "skippy-serving/trace",
@@ -31,13 +33,13 @@ axum = "0.8"
 dirs = "7"
 hex = "0.4"
 clap.workspace = true
-skippy-api = { path = "../skippy-api", version = "0.80.18", default-features = false, features = ["onnx"] }
+skippy-api = { path = "../skippy-api", version = "0.80.18", default-features = false }
 skippy-cache = { path = "../skippy-cache", version = "0.80.18" }
 skippy-commands = { path = "../skippy-commands", version = "0.80.18" }
 skippy-receipt-audit = { path = "../skippy-receipt-audit", version = "0.80.18" }
 skippy-model-hf = { path = "../skippy-model-hf", version = "0.80.18" }
 skippy-model-artifact = { path = "../skippy-model-artifact", version = "0.80.18" }
-skippy-onnx = { path = "../skippy-onnx", version = "0.80.18" }
+skippy-onnx = { path = "../skippy-onnx", version = "0.80.18", optional = true }
 skippy-inference-api = { path = "../skippy-inference-api", version = "0.80.18", default-features = false }
 skippy-config = { path = "../skippy-config", version = "0.80.18" }
 skippy-coordinator = { path = "../skippy-coordinator", version = "0.80.18" }

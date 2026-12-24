@@ -21,6 +21,10 @@ use crate::{
     serve::{default_public_bind_addr, readiness_addr, run_prompt},
 };
 
+pub(crate) fn is_bundle(path: &std::path::Path) -> bool {
+    ModelBundle::from_path(path).is_some()
+}
+
 pub(crate) fn bundle(args: &ServeOpenAiArgs) -> Result<Option<ModelBundle>> {
     let bundle = args.model_path.as_deref().and_then(ModelBundle::from_path);
     if bundle.is_none() {
