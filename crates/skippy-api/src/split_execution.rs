@@ -39,6 +39,9 @@ pub struct SplitRequest {
     pub model_path: PathBuf,
     pub model_id: Option<String>,
     pub expected_manifest_sha256: Option<String>,
+    /// SHA-256 of the whole model file, if the caller knows it. It is taken as
+    /// given and the file is not hashed. None hashes the file.
+    pub source_sha256: Option<String>,
     pub run_id: String,
     pub workers: Vec<SplitWorker>,
     pub placement: SplitPlacement,

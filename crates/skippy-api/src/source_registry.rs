@@ -127,6 +127,15 @@ pub fn into_content_addressed_identity(
 }
 
 #[cfg(test)]
+pub(super) fn is_registered(package_ref: &str) -> bool {
+    source_registry().lock().unwrap().contains_key(package_ref)
+        || verified_identity_registry()
+            .lock()
+            .unwrap()
+            .contains_key(package_ref)
+}
+
+#[cfg(test)]
 pub(super) fn register_content_addressed_source(package_ref: &str, path: &Path) {
     if !is_content_addressed_gguf_ref(package_ref) {
         return;

@@ -489,6 +489,10 @@ pub struct PlanSplitArgs {
     pub model_path: PathBuf,
     #[arg(long)]
     pub model_id: Option<String>,
+    /// SHA-256 of the whole model file. It is taken as given and the file is not
+    /// hashed, for a caller that has already checked it. Single-file models only.
+    #[arg(long, value_name = "HEX")]
+    pub source_sha256: Option<String>,
     /// Ordered worker listen endpoints, one per stage. Use routable addresses across machines.
     #[arg(long = "worker", required = true)]
     pub workers: Vec<SocketAddr>,
@@ -544,6 +548,7 @@ impl From<PlanSplitArgs> for skippy_commands::split::PlanSplitCommand {
         Self {
             model_path: args.model_path,
             model_id: args.model_id,
+            source_sha256: args.source_sha256,
             workers: args.workers,
             ctx_size: args.ctx_size,
             lanes: args.lanes,

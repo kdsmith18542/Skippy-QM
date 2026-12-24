@@ -237,6 +237,11 @@ the topology rather than editing stage files by hand. The direct-GGUF planner
 defaults to one lane, a 512-token context, and CPU execution
 (`--n-gpu-layers 0`).
 
+The planner names the model by its SHA-256, which means reading the whole file.
+A caller that already knows the digest of a single-file model can pass it as
+`--source-sha256`, and the file is not hashed. The digest is taken as given, not
+checked, so pass one from a trusted source.
+
 Split planning validates the loaded model's native stage graphs, resident tensor
 closures and activation frontiers. The planner writes these descriptors in
 `admissions.json` with schema version 2. Every model uses the same admission path.

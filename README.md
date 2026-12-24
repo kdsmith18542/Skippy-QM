@@ -25,6 +25,8 @@ ways:
 - `serve` adds opt-in token ID input and output for stage 0.
 - `plan-split` accepts `--split-at` and `--run-id`, so the caller chooses the
   layer ranges.
+- `plan-split --source-sha256` takes the digest of a model the caller has
+  already checked, so planning does not read the whole file.
 - Hardware profiling skips `vulkaninfo` when Vulkan is declared explicitly, so
   stage workers do not require the Vulkan CLI tools.
 - Linux x86_64 packages hold two builds of ggml's CPU library, for SSE4.2 and

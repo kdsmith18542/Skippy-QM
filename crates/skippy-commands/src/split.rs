@@ -7,6 +7,8 @@ use anyhow::{Context, Result, ensure};
 pub struct PlanSplitCommand {
     pub model_path: PathBuf,
     pub model_id: Option<String>,
+    /// SHA-256 of the whole model file, taken as given; None hashes the file.
+    pub source_sha256: Option<String>,
     /// Ordered worker listen endpoints, one per stage. Use routable addresses across machines.
     pub workers: Vec<SocketAddr>,
     pub ctx_size: u32,
@@ -61,6 +63,7 @@ pub fn run(args: PlanSplitCommand) -> Result<()> {
             model_path: args.model_path,
             model_id: args.model_id,
             expected_manifest_sha256: None,
+            source_sha256: args.source_sha256,
             run_id: run_id.clone(),
             workers: args
                 .workers
@@ -140,6 +143,7 @@ mod tests {
         let args = PlanSplitCommand {
             model_path: root.path().to_owned(),
             model_id: None,
+            source_sha256: None,
             workers: vec![
                 "127.0.0.1:9100".parse().unwrap(),
                 "127.0.0.1:9101".parse().unwrap(),
@@ -166,6 +170,7 @@ mod tests {
         let args = PlanSplitCommand {
             model_path: root.path().join("missing.gguf"),
             model_id: None,
+            source_sha256: None,
             workers: vec!["127.0.0.1:9100".parse().unwrap(); 2],
             ctx_size: 512,
             lanes: 1,

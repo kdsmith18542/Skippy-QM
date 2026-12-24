@@ -37,7 +37,10 @@ pub fn plan_direct_gguf(args: &SplitRequest) -> Result<AdmittedSplit> {
             .unwrap_or("local-model")
             .into()
     });
-    let identity = source::synthetic_direct_gguf_package(&model_id, &path)?;
+    let identity = match &args.source_sha256 {
+        Some(sha256) => source::direct_gguf_package_with_known_sha256(&path, sha256)?,
+        None => source::synthetic_direct_gguf_package(&model_id, &path)?,
+    };
     ensure!(
         args.expected_manifest_sha256
             .as_ref()

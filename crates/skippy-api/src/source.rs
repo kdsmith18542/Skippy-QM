@@ -26,6 +26,42 @@ pub fn synthetic_direct_gguf_package(
     synthetic_gguf_package(model_id, model_path)
 }
 
+/// The identity of a direct GGUF whose SHA-256 the caller already knows.
+///
+/// Nothing here reads the weights, so the digest is the caller's claim: it names
+/// the model but is no proof of what the file holds, and the file is not
+/// registered as verified. It suits a caller that checked the file by other
+/// means, or that holds only the parts of it that one stage loads. The model
+/// has to be a single file.
+pub fn direct_gguf_package_with_known_sha256(
+    model_path: &Path,
+    source_sha256: &str,
+) -> Result<SkippyPackageIdentity> {
+    skippy_model_ref::validate_gguf_model_path(model_path).map_err(anyhow::Error::msg)?;
+    content_addressed::validate_source_set(model_path)?;
+    // Rejects anything but 64 lowercase hex characters.
+    crate::source_registry::content_addressed_package_ref(source_sha256)?;
+    let source_paths = direct_gguf_source_paths(model_path)?;
+    let [path] = source_paths.as_slice() else {
+        anyhow::bail!(
+            "a known SHA-256 names one GGUF file, but the model has {} shards",
+            source_paths.len()
+        );
+    };
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("stat GGUF source {}", path.display()))?;
+    gguf_package_identity(
+        vec![SkippyPackageSourceFile {
+            path: path.clone(),
+            bytes: metadata.len(),
+            sha256: source_sha256.to_string(),
+        }],
+        None,
+        None,
+    )
+}
+
 /// Build a content-addressed GGUF package from the immutable provenance and
 /// object digests already recorded by Hugging Face.
 ///
@@ -73,10 +109,26 @@ fn synthetic_gguf_package_from_source_files(
     source_identity_sha256: Option<String>,
     allow_immutable_source_metadata: bool,
 ) -> Result<SkippyPackageIdentity> {
-    content_addressed::ensure_fingerprint_unchanged(
-        &source_files,
+    let identity = gguf_package_identity(
+        source_files,
         verified_fingerprint.as_deref(),
+        source_identity_sha256,
     )?;
+    crate::source_registry::register_content_addressed_identity(
+        &identity,
+        verified_fingerprint,
+        allow_immutable_source_metadata,
+    );
+    Ok(identity)
+}
+
+/// Reads the model's metadata and names it by the digests in `source_files`.
+fn gguf_package_identity(
+    source_files: Vec<SkippyPackageSourceFile>,
+    verified_fingerprint: Option<&[crate::source_registry::VerifiedFileFingerprint]>,
+    source_identity_sha256: Option<String>,
+) -> Result<SkippyPackageIdentity> {
+    content_addressed::ensure_fingerprint_unchanged(&source_files, verified_fingerprint)?;
 
     let source_model_path = source_files
         .first()
@@ -110,10 +162,7 @@ fn synthetic_gguf_package_from_source_files(
                 source_model_path.display()
             )
         })?;
-    content_addressed::ensure_fingerprint_unchanged(
-        &source_files,
-        verified_fingerprint.as_deref(),
-    )?;
+    content_addressed::ensure_fingerprint_unchanged(&source_files, verified_fingerprint)?;
 
     let source_model_sha256 = source_identity_sha256
         .unwrap_or_else(|| content_addressed::aggregate_source_sha256(&source_files));
@@ -129,7 +178,7 @@ fn synthetic_gguf_package_from_source_files(
         tensor_count,
     )?;
 
-    let identity = SkippyPackageIdentity {
+    Ok(SkippyPackageIdentity {
         package_ref,
         manifest_sha256,
         source_model_path,
@@ -142,13 +191,7 @@ fn synthetic_gguf_package_from_source_files(
         tensor_count,
         generation: None,
         publisher_defaults: None,
-    };
-    crate::source_registry::register_content_addressed_identity(
-        &identity,
-        verified_fingerprint,
-        allow_immutable_source_metadata,
-    );
-    Ok(identity)
+    })
 }
 
 pub fn direct_gguf_source_paths(model_path: &Path) -> Result<Vec<PathBuf>> {
@@ -482,6 +525,53 @@ mod tests {
             identity.activation_width, 4096,
             "GGUF embedding length must be reported"
         );
+    }
+
+    #[test]
+    fn known_sha256_gives_the_identity_that_hashing_would() {
+        let root = tempfile::tempdir().unwrap();
+        let gguf = root.path().join("b.gguf");
+        write_colocated_gguf(&gguf);
+        let hashed = synthetic_direct_gguf_package("model", &gguf).unwrap();
+
+        let known =
+            direct_gguf_package_with_known_sha256(&gguf, &hashed.source_model_sha256).unwrap();
+
+        assert_eq!(known, hashed);
+    }
+
+    #[test]
+    fn known_sha256_is_neither_checked_nor_registered_as_verified() {
+        let root = tempfile::tempdir().unwrap();
+        let gguf = root.path().join("b.gguf");
+        write_colocated_gguf(&gguf);
+        let claimed = "5a".repeat(32);
+
+        let identity = direct_gguf_package_with_known_sha256(&gguf, &claimed).unwrap();
+
+        assert_eq!(identity.source_model_sha256, claimed);
+        assert!(!crate::source_registry::is_registered(
+            &identity.package_ref
+        ));
+    }
+
+    #[test]
+    fn known_sha256_must_be_a_digest_of_a_single_file() {
+        let root = tempfile::tempdir().unwrap();
+        let gguf = root.path().join("b.gguf");
+        write_colocated_gguf(&gguf);
+        for bad in ["", "5a", &"5A".repeat(32), &"zz".repeat(32)] {
+            assert!(
+                direct_gguf_package_with_known_sha256(&gguf, bad).is_err(),
+                "{bad:?} was taken as a digest"
+            );
+        }
+
+        let first = root.path().join("Model-00001-of-00002.gguf");
+        write_colocated_gguf(&first);
+        write_colocated_gguf(&root.path().join("Model-00002-of-00002.gguf"));
+        let error = direct_gguf_package_with_known_sha256(&first, &"5a".repeat(32)).unwrap_err();
+        assert!(error.to_string().contains("2 shards"), "{error:#}");
     }
 
     #[test]
