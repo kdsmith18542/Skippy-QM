@@ -1,7 +1,7 @@
 //! Serial target steps and classic serial draft verification.
 
 use super::*;
-use skippy_protocol::binary::StageReply;
+use skippy_protocol::binary::{StageReply, StageStateHeader};
 
 pub(super) struct ClassicProposal {
     pub(super) tokens: Vec<i32>,
@@ -78,10 +78,14 @@ impl DecodeLoop<'_, '_> {
         &mut self,
         remaining: usize,
     ) -> InferenceResult<ClassicProposal> {
+        // Without a key the final stage could not read the guesses, and every
+        // one would be rejected.
+        let readable = !self.request.withholds_token_ids(self.backend.kv.is_some())
+            || self.request.can_seal_guesses();
         self.draft.propose_classic(
             self.tokens.current,
             &self.tokens.context,
-            remaining,
+            if readable { remaining } else { 0 },
             self.request.ngram_max,
         )
     }
@@ -115,6 +119,9 @@ impl DecodeLoop<'_, '_> {
             request_class: self.request.ids.request_class(),
         })?;
         message.state.set_split_dflash(self.request.split_dflash());
+        message
+            .state
+            .set_retired_window_tokens(std::mem::take(&mut self.tokens.retired_window));
         let verify = self.backend.execute_embedded_stage_message(
             self.request,
             self.downstream,
@@ -151,18 +158,31 @@ impl DecodeLoop<'_, '_> {
         let checkpoint_no_longer_needed =
             verify_checkpoint_no_longer_needed(decision.commit_count, verify_inputs.len());
         if checkpoint_no_longer_needed {
-            self.backend.retire_verify_window(
-                self.request,
-                self.downstream,
-                None,
-                self.session_key,
-                VerifyRetirement {
-                    request_id: self.request.ids.request_id,
-                    session_id: self.request.ids.session_id,
-                    token_start: self.prefill_token_count + self.tokens.decoded,
-                    token_count: verify_inputs.len(),
-                },
-            )?;
+            let retirement = VerifyRetirement {
+                request_id: self.request.ids.request_id,
+                session_id: self.request.ids.session_id,
+                token_start: self.prefill_token_count + self.tokens.decoded,
+                token_count: verify_inputs.len(),
+            };
+            // The next message starts where this window ends, unless a native
+            // MTP or pipelined window is dispatched instead.
+            if self.request.native_mtp_draft_tokens() == 0
+                && !self.pipeline.enabled
+                && decision.commit_count == verify_inputs.len()
+                && verify_inputs.len() <= StageStateHeader::MAX_RETIRED_WINDOW_TOKENS
+            {
+                self.backend
+                    .retire_local_verify_window(self.session_key, &retirement)?;
+                self.tokens.retired_window = verify_inputs.len();
+            } else {
+                self.backend.retire_verify_window(
+                    self.request,
+                    self.downstream,
+                    None,
+                    self.session_key,
+                    retirement,
+                )?;
+            }
         }
         self.draft.stats.observe_verify_decision(
             decision,
@@ -310,11 +330,16 @@ impl DecodeLoop<'_, '_> {
     }
 
     fn forward_serial_token(&mut self, decode_step: u32) -> InferenceResult<SerialReply> {
-        let uses_context_sideband = decode_uses_context_sideband(
-            &self.tokens.context,
-            self.tokens.current,
-            skippy_protocol::binary::MAX_STAGE_SIDEBAND_VALUES,
-        );
+        // Later stages read the whole context only to record it in a prompt
+        // cache; without one it would only grow every message.
+        let uses_context_sideband = self.backend.kv.is_some()
+            && decode_uses_context_sideband(
+                &self.tokens.context,
+                self.tokens.current,
+                skippy_protocol::binary::MAX_STAGE_SIDEBAND_VALUES,
+            );
+        self.message
+            .set_retired_window_tokens(std::mem::take(&mut self.tokens.retired_window));
         let decode_step_index = usize::try_from(decode_step)
             .map_err(|_| InferenceError::backend("decode step exceeds usize"))?;
         let message = if uses_context_sideband {
@@ -394,13 +419,16 @@ impl DecodeLoop<'_, '_> {
         let output = batch_outcome.output;
         let stage0_compute_ms = stage0_timer.elapsed_ms();
         self.metrics.stage0_compute_ms += stage0_compute_ms;
-        let forwarded = forwarded_stage_message_timed(
+        let mut forwarded = forwarded_stage_message_timed(
             self.request.config,
             message,
             &output,
             self.request.activation_width,
         )
         .map_err(openai_backend_error)?;
+        if self.request.withholds_token_ids(self.backend.kv.is_some()) {
+            forwarded.message.withhold_token_ids();
+        }
         self.metrics.forward_activation_encode_ms += forwarded.activation_encode_ms;
         self.metrics.output_activation_bytes = self
             .metrics

@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::{self, Read},
+    io::{self, Read, Write},
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
@@ -22,6 +22,7 @@ use skippy_protocol::{
     },
 };
 
+use super::guess_seal::GuessKey;
 use super::socket::{connect_downstream_socket, downstream_source_ip, resolve_downstream_endpoint};
 use super::stage_execution::{
     consume_optional_client_ready_hello, send_client_ready_hello_if_enabled,
@@ -49,6 +50,16 @@ pub struct PredictionReturnHub {
     /// replying keeps its connection, and its listener slot, forever.
     streams: Mutex<HashMap<PredictionReturnKey, Vec<(u64, TcpStream)>>>,
     next_stream_id: AtomicU64,
+    /// The final stage's connection for each request that has one.
+    final_stages: Mutex<HashMap<PredictionReturnKey, FinalStage>>,
+}
+
+struct FinalStage {
+    stream: TcpStream,
+    /// Set once sent. A final stage reads the key when a sealed window
+    /// arrives, so one sent without a window would stay unread, and closing
+    /// a connection with unread data can discard its last reply.
+    key: Option<GuessKey>,
 }
 
 // Return sinks normally wait only until the matching generation reaches the
@@ -77,6 +88,7 @@ impl Default for PredictionReturnHub {
             waiters: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             next_stream_id: AtomicU64::new(0),
+            final_stages: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -307,6 +319,9 @@ impl PredictionReturnHub {
     }
 
     fn close_streams(&self, key: PredictionReturnKey) {
+        if let Ok(mut finals) = self.final_stages.lock() {
+            finals.remove(&key);
+        }
         let streams = self
             .streams
             .lock()
@@ -354,6 +369,17 @@ impl PredictionReturnHub {
             bail!("expected prediction return open message");
         }
         let key = PredictionReturnKey::new(open.request_id, open.session_id);
+        // Only a final stage connects here. A stream stage 0 opened itself
+        // may end at another stage, so it never carries a key.
+        if let Ok(stream) = stream.try_clone()
+            && let Ok(mut finals) = self.final_stages.lock()
+        {
+            finals.insert(key, FinalStage { stream, key: None });
+        }
+        // The waiter may have ended before the insertion.
+        if !self.has_waiter(key) {
+            self.close_streams(key);
+        }
         self.handle_return_stream(key, stream)
     }
 
@@ -488,6 +514,27 @@ pub(crate) struct PredictionReturnReceiver {
 type ReturnChannel = mpsc::Receiver<Result<StageReply, String>>;
 
 impl PredictionReturnReceiver {
+    /// Whether this request's final stage has connected and can be sent a key.
+    pub(crate) fn can_seal(&self) -> bool {
+        self.hub
+            .final_stages
+            .lock()
+            .is_ok_and(|finals| finals.contains_key(&self.key))
+    }
+
+    /// The key shared with this request's final stage, sent on first use. The
+    /// caller must send a sealed window next.
+    pub(crate) fn guess_key(&self) -> Option<GuessKey> {
+        let mut finals = self.hub.final_stages.lock().ok()?;
+        let stage = finals.get_mut(&self.key)?;
+        if stage.key.is_none() {
+            let key = GuessKey::random();
+            stage.stream.write_all(key.as_bytes()).ok()?;
+            stage.key = Some(key);
+        }
+        stage.key
+    }
+
     pub(crate) fn attach_opened_stream(&self, stream: TcpStream) {
         let hub = self.hub.clone();
         let key = self.key;
@@ -1016,6 +1063,33 @@ mod tests {
         let hub = hub.clone();
         let reader = thread::spawn(move || hub.handle_return_connection(open, server));
         (client, reader)
+    }
+
+    #[test]
+    fn the_final_stage_receives_the_key_only_once_a_window_is_sealed() {
+        let hub = Arc::new(PredictionReturnHub::default());
+        let receiver = hub.register(81, 83).unwrap();
+        assert!(!receiver.can_seal());
+        assert!(receiver.guess_key().is_none());
+
+        let (mut stage, reader) = open_return_stream(&hub, 81, 83);
+        while !receiver.can_seal() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        stage.set_nonblocking(true).unwrap();
+        assert_eq!(
+            stage.read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        stage.set_nonblocking(false).unwrap();
+
+        let key = receiver.guess_key().unwrap();
+        assert!(GuessKey::receive(&mut stage).unwrap() == key);
+        assert!(receiver.guess_key() == Some(key));
+
+        receiver.restart();
+        assert!(!receiver.can_seal());
+        reader.join().unwrap().unwrap();
     }
 
     // A missed prefix restore ends with a stop that closes the final stage's

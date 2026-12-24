@@ -150,6 +150,11 @@ impl ReusableDecodeMessage {
         self.message.state.set_split_dflash(split_dflash);
     }
 
+    /// Names the accepted verify window the next decode retires, or none.
+    pub(super) fn set_retired_window_tokens(&mut self, tokens: usize) {
+        self.message.state.set_retired_window_tokens(tokens);
+    }
+
     fn into_message(self) -> StageWireMessage {
         self.message
     }

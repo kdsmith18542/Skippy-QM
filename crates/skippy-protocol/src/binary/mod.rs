@@ -601,6 +601,47 @@ mod tests {
     }
 
     #[test]
+    fn retired_window_round_trips_beside_other_flags() {
+        let frame = multipart_activation_frame(1);
+        let mut message = activation_message(&frame, crate::StageActivationCodec::RawF32V1);
+        message.pos_start = 40;
+        message.state.flags |= state_flags::LIGHT_CONTEXT;
+        assert_eq!(message.state.retired_window(message.pos_start), None);
+        message.state.set_retired_window_tokens(3);
+
+        let mut bytes = Vec::new();
+        write_stage_message(&mut bytes, &message).unwrap();
+        let mut decoded = read_stage_message(Cursor::new(bytes), 2).unwrap();
+        assert_eq!(
+            decoded.state.retired_window(decoded.pos_start),
+            Some((37, 3))
+        );
+        assert_eq!(decoded.state.retired_window(2), None);
+        assert_ne!(decoded.state.flags & state_flags::LIGHT_CONTEXT, 0);
+
+        let max = StageStateHeader::MAX_RETIRED_WINDOW_TOKENS;
+        decoded.state.set_retired_window_tokens(max);
+        assert_eq!(
+            decoded.state.retired_window(max as i32),
+            Some((0, max as u64))
+        );
+        decoded.state.set_retired_window_tokens(0);
+        assert_eq!(decoded.state.retired_window(decoded.pos_start), None);
+        assert_ne!(decoded.state.flags & state_flags::LIGHT_CONTEXT, 0);
+    }
+
+    #[test]
+    fn withheld_token_ids_keep_their_count() {
+        let frame = multipart_activation_frame(1);
+        let mut message = activation_message(&frame, crate::StageActivationCodec::RawF32V1);
+        message.tokens = vec![11, 12, 13];
+        message.state.current_token = 13;
+        message.withhold_token_ids();
+        assert_eq!(message.tokens, vec![0, 0, 0]);
+        assert_eq!(message.state.current_token, 0);
+    }
+
+    #[test]
     fn stage_message_round_trips_every_activation_codec_with_typed_parts() {
         let frame = multipart_activation_frame(2);
         let i32_part = frame.desc.parts[1];

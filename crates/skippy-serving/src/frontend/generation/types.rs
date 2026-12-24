@@ -33,6 +33,7 @@ use skippy_inference_api::generation::GenerationRequest;
 use skippy_protocol::StageConfig;
 use skippy_protocol::binary::StageReply;
 use skippy_protocol::binary::StageReplyStats;
+use skippy_runtime::ReasoningBudget;
 use skippy_runtime::SamplingConfig;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -380,6 +381,25 @@ impl EmbeddedStageZeroGeneration<'_> {
         }
     }
 
+    /// Whether the final stage can be sent the key that seals verify windows.
+    pub(in crate::frontend) fn can_seal_guesses(&self) -> bool {
+        self.prediction_return
+            .as_ref()
+            .is_some_and(PredictionReturnReceiver::can_seal)
+    }
+
+    /// Whether later stages get zeros in place of this generation's token
+    /// ids. They compute from activations, so they need the ids only to record
+    /// a prompt cache, to draft, or to sample by what came before. The final
+    /// stage also compares a verify window's guesses, which go sealed.
+    pub(in crate::frontend) fn withholds_token_ids(&self, prefix_cache: bool) -> bool {
+        !prefix_cache
+            && self.native_mtp_draft_tokens() == 0
+            && !self.split_dflash()
+            && self.chat_sampling_metadata.is_none()
+            && !sampling_reads_history(self.sampling)
+    }
+
     /// Draft depth to request of the final stage on decode and verify messages.
     pub(in crate::frontend) fn native_mtp_draft_tokens(&self) -> usize {
         if self.native_mtp_enabled {
@@ -388,6 +408,16 @@ impl EmbeddedStageZeroGeneration<'_> {
             0
         }
     }
+}
+
+/// Whether the sampler's choice depends on earlier tokens.
+fn sampling_reads_history(sampling: &SamplingConfig) -> bool {
+    sampling.presence_penalty != 0.0
+        || sampling.frequency_penalty != 0.0
+        || sampling.repeat_penalty != 1.0
+        || sampling.dry.multiplier != 0.0
+        || sampling.indexed_draw
+        || sampling.reasoning_budget != ReasoningBudget::Unrestricted
 }
 
 pub(in crate::frontend) struct SplitMultimodalGeneration<'a> {
@@ -813,5 +843,51 @@ mod tests {
             timings.get("native_mtp_draft_yield"),
             Some(&json!(93.0 / 232.0))
         );
+    }
+}
+
+#[cfg(test)]
+mod withheld_token_id_tests {
+    use super::*;
+
+    #[test]
+    fn only_history_free_sampling_lets_token_ids_be_withheld() {
+        let plain = SamplingConfig {
+            enabled: true,
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 40,
+            repeat_penalty: 1.0,
+            ..SamplingConfig::default()
+        };
+        assert!(!sampling_reads_history(&plain));
+        assert!(!sampling_reads_history(&SamplingConfig::default()));
+        for sampling in [
+            SamplingConfig {
+                presence_penalty: 0.5,
+                ..plain.clone()
+            },
+            SamplingConfig {
+                frequency_penalty: 0.5,
+                ..plain.clone()
+            },
+            SamplingConfig {
+                repeat_penalty: 1.1,
+                ..plain.clone()
+            },
+            SamplingConfig {
+                indexed_draw: true,
+                ..plain.clone()
+            },
+            SamplingConfig {
+                reasoning_budget: ReasoningBudget::Explicit(8),
+                ..plain.clone()
+            },
+        ] {
+            assert!(sampling_reads_history(&sampling));
+        }
+        let mut dry = plain;
+        dry.dry.multiplier = 0.5;
+        assert!(sampling_reads_history(&dry));
     }
 }

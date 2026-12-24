@@ -66,6 +66,23 @@ pub(super) struct DispatchedEmbeddedStage {
 }
 
 impl StageOpenAiBackend {
+    /// Drops stage 0's own rollback state for an accepted verify window.
+    pub(super) fn retire_local_verify_window(
+        &self,
+        session_key: &str,
+        retirement: &VerifyRetirement,
+    ) -> InferenceResult<()> {
+        let scheduler_session_key = session_key.to_string();
+        let token_start = retirement.token_start as u64;
+        let token_count = retirement.token_count as u64;
+        self.iteration_scheduler
+            .execute_runtime("embedded-verify-retire", move |runtime| {
+                runtime
+                    .retire_verify_checkpoint(&scheduler_session_key, token_start, token_count)
+                    .map_err(openai_backend_error)
+            })
+    }
+
     pub(super) fn retire_verify_window(
         &self,
         request: &EmbeddedStageZeroGeneration<'_>,
@@ -74,17 +91,7 @@ impl StageOpenAiBackend {
         session_key: &str,
         retirement: VerifyRetirement,
     ) -> InferenceResult<()> {
-        let scheduler_session_key = session_key.to_string();
-        self.iteration_scheduler
-            .execute_runtime("embedded-verify-retire", move |runtime| {
-                runtime
-                    .retire_verify_checkpoint(
-                        &scheduler_session_key,
-                        retirement.token_start as u64,
-                        retirement.token_count as u64,
-                    )
-                    .map_err(openai_backend_error)
-            })?;
+        self.retire_local_verify_window(session_key, &retirement)?;
         let message = retire_verify_window_message(
             retirement.request_id,
             retirement.session_id,
@@ -272,13 +279,22 @@ impl StageOpenAiBackend {
                 now_unix_nanos() as u64,
             );
         }
-        let forwarded = forwarded_stage_message_timed(
+        let mut forwarded = forwarded_stage_message_timed(
             request.config,
             message,
             &output.output,
             request.activation_width,
         )
         .map_err(openai_backend_error)?;
+        if request.withholds_token_ids(self.kv.is_some()) {
+            let key = (message.kind == WireMessageKind::VerifyWindow)
+                .then(|| request.prediction_return.as_ref()?.guess_key())
+                .flatten();
+            match key {
+                Some(key) => key.seal(&mut forwarded.message),
+                None => forwarded.message.withhold_token_ids(),
+            }
+        }
         let forward_activation_bytes = forwarded.message.activation.len();
         request.record_forwarded_features(false, forwarded.dflash_feature_bytes);
         let write_timer = PhaseTimer::start();

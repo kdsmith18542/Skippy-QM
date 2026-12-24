@@ -51,6 +51,7 @@ pub(super) fn run_embedded_decode(
             .expect("checked non-empty prompt"),
         context: request.prompt_token_ids.to_vec(),
         decoded: 0,
+        retired_window: 0,
         exact_replay: Vec::new(),
     };
     let mut message = ReusableDecodeMessage::new(ReusableDecodeMessageArgs {
@@ -166,6 +167,9 @@ struct DecodeLoop<'a, 'request> {
 struct DecodeTokens {
     current: i32,
     decoded: usize,
+    /// The size of the accepted verify window that the next message asks
+    /// later stages to retire, or zero.
+    retired_window: usize,
     context: Vec<i32>,
     exact_replay: Vec<i32>,
 }

@@ -452,9 +452,16 @@ impl EmbeddedPrefill<'_, '_> {
         request
             .record_forwarded_features(true, skippy_runtime::dflash_feature_payload_bytes(output));
         let pending_prefill_replies_before = metrics.reply_credits.pending;
+        let withhold_token_ids = request.withholds_token_ids(self.backend.kv.is_some());
         let forwarded_messages: Vec<_> = forwarded_frames
             .into_iter()
-            .map(|forwarded| forwarded.message)
+            .map(|forwarded| {
+                let mut message = forwarded.message;
+                if withhold_token_ids {
+                    message.withhold_token_ids();
+                }
+                message
+            })
             .collect();
         let sent = send_prefill_frames(
             downstream,

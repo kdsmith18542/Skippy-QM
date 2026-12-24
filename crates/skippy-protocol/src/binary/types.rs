@@ -250,6 +250,16 @@ pub mod state_flags {
     /// A 25-byte W3C trace context (`trace_id`, `parent_span_id`, `trace_flags`)
     /// follows the optional chat sampling metadata.
     pub const TRACE_CONTEXT: i32 = 1 << 20;
+    /// Bits 21..=27: the size of the fully accepted verify window that ends
+    /// where this decode or verify message starts. The receiver retires that
+    /// window first, so no separate retirement message shows a network
+    /// observer that a window was accepted. Zero retires nothing.
+    pub const RETIRED_WINDOW_TOKENS_SHIFT: u32 = 21;
+    pub const RETIRED_WINDOW_TOKENS_MASK: i32 = 0x7F << RETIRED_WINDOW_TOKENS_SHIFT;
+    /// On a verify message: the token ids are masked with a key that only
+    /// stage 0 and the final stage hold. Other stages forward them as they
+    /// are and compute without them.
+    pub const TOKEN_IDS_SEALED: i32 = 1 << 28;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -566,6 +576,41 @@ impl StageStateHeader {
         }
     }
 
+    pub fn token_ids_sealed(self) -> bool {
+        self.flags & state_flags::TOKEN_IDS_SEALED != 0
+    }
+
+    pub fn set_token_ids_sealed(&mut self, sealed: bool) {
+        if sealed {
+            self.flags |= state_flags::TOKEN_IDS_SEALED;
+        } else {
+            self.flags &= !state_flags::TOKEN_IDS_SEALED;
+        }
+    }
+
+    /// The accepted verify window to retire before running this message, as
+    /// `(token_start, token_count)`; see `state_flags::RETIRED_WINDOW_TOKENS_MASK`.
+    pub fn retired_window(self, pos_start: i32) -> Option<(u64, u64)> {
+        let tokens = (self.flags & state_flags::RETIRED_WINDOW_TOKENS_MASK)
+            >> state_flags::RETIRED_WINDOW_TOKENS_SHIFT;
+        let start = pos_start.checked_sub(tokens)?;
+        (tokens > 0).then_some((u64::try_from(start).ok()?, u64::try_from(tokens).ok()?))
+    }
+
+    /// The largest accepted window a message can ask its receiver to retire.
+    pub const MAX_RETIRED_WINDOW_TOKENS: usize = (state_flags::RETIRED_WINDOW_TOKENS_MASK
+        >> state_flags::RETIRED_WINDOW_TOKENS_SHIFT)
+        as usize;
+
+    /// Asks the receiver to retire an accepted window of `tokens`, at most
+    /// `MAX_RETIRED_WINDOW_TOKENS`; zero asks for nothing.
+    pub fn set_retired_window_tokens(&mut self, tokens: usize) {
+        debug_assert!(tokens <= Self::MAX_RETIRED_WINDOW_TOKENS);
+        self.flags &= !state_flags::RETIRED_WINDOW_TOKENS_MASK;
+        self.flags |= (tokens.min(Self::MAX_RETIRED_WINDOW_TOKENS) as i32)
+            << state_flags::RETIRED_WINDOW_TOKENS_SHIFT;
+    }
+
     pub fn split_dflash(self) -> bool {
         self.flags & state_flags::SPLIT_DFLASH != 0
     }
@@ -705,6 +750,14 @@ impl StageWireMessage {
             return None;
         }
         u64::try_from(self.pos_start).ok()
+    }
+
+    /// Replaces every token id with zero, keeping the counts. A stage that
+    /// takes activations needs the ids only for sampling history, prompt
+    /// caching and drafting.
+    pub fn withhold_token_ids(&mut self) {
+        self.tokens.fill(0);
+        self.state.current_token = 0;
     }
 
     pub fn verify_window_id(&self) -> Option<i32> {

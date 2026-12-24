@@ -131,7 +131,11 @@ fn prepare_binary_frame(
         output_activation_width,
         ..
     } = *context;
-    let token_ids = token_sideband_or_fill(&message)?;
+    let mut token_ids = token_sideband_or_fill(&message)?;
+    if message.state.token_ids_sealed() {
+        // Only a stage that forwards the window sees it sealed.
+        token_ids.fill(0);
+    }
     // Session alignment must run on the scheduler before any lookup or
     // compute touches the runtime, but it does not deserve its own
     // scheduler round-trip: it rides inside the first runtime closure

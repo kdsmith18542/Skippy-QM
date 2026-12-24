@@ -166,6 +166,26 @@ pub(super) fn handle_stop(
     send_reply_ack_with_stats(upstream, stop_stats).context("send stop ACK")
 }
 
+/// Drops this stage's rollback state for an accepted verify window.
+pub(super) fn retire_local_verify_window(
+    iteration_scheduler: &IterationScheduler,
+    session_key: &str,
+    token_start: u64,
+    token_count: u64,
+) -> Result<()> {
+    let scheduler_session_key = session_key.to_string();
+    iteration_scheduler
+        .execute_runtime("binary-verify-retire", move |runtime| {
+            runtime
+                .retire_verify_checkpoint(&scheduler_session_key, token_start, token_count)
+                .map_err(|error| {
+                    skippy_inference_api::InferenceError::backend(format!("{error:#}"))
+                })
+        })
+        .map_err(|error| anyhow::anyhow!(format!("{error:#}")))
+        .context("retire binary stage verify checkpoint")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_verify_retirement(
     iteration_scheduler: &IterationScheduler,
@@ -184,17 +204,7 @@ pub(super) fn handle_verify_retirement(
         .context("verify retirement position must be non-negative")?;
     let token_count = u64::try_from(message.token_count)
         .context("verify retirement count must be non-negative")?;
-    let scheduler_session_key = session_key.to_string();
-    iteration_scheduler
-        .execute_runtime("binary-verify-retire", move |runtime| {
-            runtime
-                .retire_verify_checkpoint(&scheduler_session_key, token_start, token_count)
-                .map_err(|error| {
-                    skippy_inference_api::InferenceError::backend(format!("{error:#}"))
-                })
-        })
-        .map_err(|error| anyhow::anyhow!(format!("{error:#}")))
-        .context("retire binary stage verify checkpoint")?;
+    retire_local_verify_window(iteration_scheduler, session_key, token_start, token_count)?;
     if let Some(downstream) = downstream.as_mut() {
         write_stage_message_conditioned(&mut **downstream, message, downstream_wire_condition)
             .context("forward verify retirement")?;

@@ -6,7 +6,7 @@ use super::ConnectionWorkerControl;
 use super::async_forwarder::AsyncForwarder;
 use super::control_messages::{
     handle_generation_control, handle_prefix_cache_control, handle_session_control, handle_stop,
-    handle_verify_retirement,
+    handle_verify_retirement, retire_local_verify_window,
 };
 use super::message_receive::{next_connection_session_id, spawn_message_reader};
 use super::reply::reply_window_for_message;
@@ -21,6 +21,7 @@ use super::telemetry::emit_binary_message_received;
 use crate::binary_transport::WireCondition;
 use crate::binary_transport::direct_return;
 use crate::binary_transport::direct_return::PredictionReturnSinks;
+use crate::binary_transport::guess_seal::GuessKey;
 use crate::binary_transport::stage_execution::binary_message_session_id;
 use crate::binary_transport::stage_execution::elapsed_ms;
 use crate::binary_transport::stage_execution::last_stage_decode_batch_enabled;
@@ -135,6 +136,7 @@ fn handle_binary_connection_messages(
     let mut pending_reply_stats = StageReplyStats::default();
     let mut request_summary = BinaryRequestSummary::default();
     let mut prediction_return_streams: BTreeMap<(u64, u64), TcpStream> = BTreeMap::new();
+    let mut guess_keys = BTreeMap::new();
     let mut next_message = Some(first_message);
     let discard_registry = Arc::new(StaleDiscardRegistry::default());
     let inbound_reader = spawn_message_reader(
@@ -187,6 +189,7 @@ fn handle_binary_connection_messages(
         pending_reply_stats: &mut pending_reply_stats,
         request_summary: &mut request_summary,
         prediction_return_streams: &mut prediction_return_streams,
+        guess_keys: &mut guess_keys,
         session_tracker,
     };
     loop {
@@ -277,6 +280,7 @@ struct BinaryMessageIo<'a> {
     pending_reply_stats: &'a mut StageReplyStats,
     request_summary: &'a mut BinaryRequestSummary,
     prediction_return_streams: &'a mut BTreeMap<(u64, u64), TcpStream>,
+    guess_keys: &'a mut BTreeMap<(u64, u64), GuessKey>,
     session_tracker: &'a mut ConnectionSessionTracker,
 }
 
@@ -295,6 +299,31 @@ struct FrameContext<'a> {
 }
 
 impl BinaryMessageIo<'_> {
+    /// Restores a sealed window's token ids on the final stage.
+    fn open_sealed_window(&mut self, message: &mut StageWireMessage) -> Result<()> {
+        if !message.state.token_ids_sealed() || self.downstream.is_some() {
+            return Ok(());
+        }
+        let request = (message.request_id, message.session_id);
+        let key = match self.guess_keys.get(&request) {
+            Some(key) => *key,
+            None => {
+                let stream = self
+                    .prediction_return_streams
+                    .get_mut(&request)
+                    .context("a sealed window needs a prediction return connection")?;
+                let key = GuessKey::receive(stream)?;
+                let streams = &*self.prediction_return_streams;
+                self.guess_keys
+                    .retain(|request, _| streams.contains_key(request));
+                self.guess_keys.insert(request, key);
+                key
+            }
+        };
+        key.open(message);
+        Ok(())
+    }
+
     fn discard_buffered_verify(
         &mut self,
         discard_registry: &StaleDiscardRegistry,
@@ -402,6 +431,19 @@ fn dispatch_binary_control(
         return Ok(None);
     }
 
+    // An accepted window can be retired by the message that follows it, which
+    // each stage forwards with the same request in its state.
+    if message.authoritative_session_position().is_some()
+        && let Some((token_start, token_count)) = message.state.retired_window(message.pos_start)
+    {
+        retire_local_verify_window(
+            context.iteration_scheduler,
+            session_key,
+            token_start,
+            token_count,
+        )?;
+    }
+
     if message.kind.is_session_control() {
         handle_session_control(
             context.iteration_scheduler,
@@ -504,6 +546,7 @@ fn dispatch_binary_control(
         bail!("binary stage state does not match message kind");
     }
 
+    io.open_sealed_window(&mut message)?;
     if io.discard_buffered_verify(discard_registry, &message)? {
         return Ok(None);
     }
