@@ -27,6 +27,8 @@ ways:
   layer ranges.
 - Hardware profiling skips `vulkaninfo` when Vulkan is declared explicitly, so
   stage workers do not require the Vulkan CLI tools.
+- Linux x86_64 packages hold two builds of ggml's CPU library, for SSE4.2 and
+  for AVX2, and load the one the processor supports.
 - ONNX serving is an optional `onnx` feature of `skippy-cli`. Releases leave it
   out, because ONNX Runtime needs AVX as soon as the program starts.
 

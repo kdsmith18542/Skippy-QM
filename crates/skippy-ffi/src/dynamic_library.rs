@@ -66,7 +66,42 @@ pub(crate) unsafe fn load(path: &Path) -> Result<Library, String> {
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) unsafe fn load(path: &Path) -> Result<Library, String> {
+    let selected = for_processor(path, supports_x86_64_v3());
+    let path = selected.as_deref().unwrap_or(path);
     unsafe { Library::new(path) }.map_err(|error| format_load_error(path, &error))
+}
+
+/// The copy of `path` built for newer x86 processors, when the runtime has one
+/// and this processor can run it. ld.so chooses the same way for dependencies,
+/// but not for a library opened by path; choosing differently would load both.
+#[cfg(not(target_os = "windows"))]
+fn for_processor(path: &Path, x86_64_v3: bool) -> Option<std::path::PathBuf> {
+    if !x86_64_v3 {
+        return None;
+    }
+    let newer = path
+        .parent()?
+        .join("glibc-hwcaps/x86-64-v3")
+        .join(path.file_name()?);
+    newer.is_file().then_some(newer)
+}
+
+/// Every feature of the x86-64-v3 level beyond v2.
+#[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+fn supports_x86_64_v3() -> bool {
+    use std::arch::is_x86_feature_detected as has;
+    has!("avx2")
+        && has!("bmi1")
+        && has!("bmi2")
+        && has!("f16c")
+        && has!("fma")
+        && has!("lzcnt")
+        && has!("movbe")
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_arch = "x86_64")))]
+fn supports_x86_64_v3() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -95,6 +130,24 @@ mod tests {
         {
             assert!(message.contains(&format!("OS error {code}")));
         }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn newer_processors_get_their_own_copy_when_there_is_one() {
+        let dir = std::env::temp_dir().join(format!("skippy-ffi-hwcaps-{}", std::process::id()));
+        let newer = dir.join("glibc-hwcaps/x86-64-v3");
+        std::fs::create_dir_all(&newer).unwrap();
+        std::fs::write(newer.join("libggml-cpu.so.1"), b"").unwrap();
+
+        let cpu = dir.join("libggml-cpu.so.1");
+        assert_eq!(
+            super::for_processor(&cpu, true),
+            Some(newer.join("libggml-cpu.so.1"))
+        );
+        assert_eq!(super::for_processor(&cpu, false), None);
+        assert_eq!(super::for_processor(&dir.join("libggml.so.1"), true), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(not(target_os = "windows"))]

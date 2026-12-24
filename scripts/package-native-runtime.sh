@@ -722,6 +722,37 @@ rewrite_linux_runtime_paths() {
         library="$stage_dir/$rel_path"
         set_linux_runpath "\$ORIGIN" "$library"
     done
+    for library in "$stage_dir"/lib/glibc-hwcaps/*/*.so*; do
+        [[ ! -f "$library" ]] || set_linux_runpath "\$ORIGIN/../.." "$library"
+    done
+}
+
+# ggml's CPU library is compiled for AVX2, and a processor without it dies with
+# an illegal instruction even when a GPU runs the model. Ship an SSE4.2 build
+# under the normal names and the AVX2 one where ld.so looks for x86-64-v3
+# libraries; skippy-ffi makes the same choice for the paths it opens itself.
+add_x86_baseline_cpu_library() {
+    [[ "$TARGET_TRIPLE" == x86_64-*linux* && "$BUILD" == "1" ]] || return 0
+    local build_dir="${LLAMA_STAGE_BUILD_DIR%/}-x86-64-v2" v3="$stage_dir/lib/glibc-hwcaps/x86-64-v3"
+    local soname=libggml-cpu.so.1 library setting
+    local -a settings=()
+    [[ -f "$stage_dir/lib/$soname" ]] || { echo "$soname is missing from the runtime" >&2; exit 1; }
+    # Same options as the main build, apart from the instruction sets.
+    while IFS= read -r setting; do
+        settings+=("-D$setting")
+    done < <(grep -E '^(GGML_(OPENMP|LLAMAFILE|CPU_REPACK)|CMAKE_BUILD_TYPE|CMAKE_C_COMPILER|CMAKE_CXX_COMPILER)(:[A-Z]+)?=' \
+        "$LLAMA_STAGE_BUILD_DIR/CMakeCache.txt")
+    env -u SOURCE_DATE_EPOCH cmake -S "$LLAMA_WORKDIR" -B "$build_dir" "${settings[@]}" \
+        -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=OFF -DGGML_AVX2=OFF \
+        -DGGML_BMI2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF \
+        -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF >&2
+    cmake --build "$build_dir" --config Release --parallel "${CARGO_BUILD_JOBS:-4}" --target ggml-cpu >&2
+    mkdir -p "$v3"
+    # Every name must exist in both places, or one process would load both.
+    for library in "$stage_dir"/lib/libggml-cpu.so*; do
+        mv "$library" "$v3/"
+        cp -L "$(find "$build_dir" -name "$soname" -print -quit)" "$library"
+    done
 }
 
 if [[ -z "$TARGET_TRIPLE" ]]; then
@@ -806,6 +837,7 @@ for library in "${runtime_libraries[@]}"; do
     library_paths+=("lib/$name")
 done
 linux_relocatable_library_paths=("${library_paths[@]}")
+add_x86_baseline_cpu_library
 
 build_gpu_benchmark_tool
 build_model_package_tool
@@ -893,7 +925,9 @@ rewrite_linux_runtime_paths
 
 # Relocation is complete: retain every loader name but archive identical bytes once.
 if [[ "$runtime_os" == linux ]]; then
-    "${SKIPPY_PYTHON:-python3}" "$SCRIPT_DIR/native-library-aliases.py" "$stage_dir/lib"
+    for library_dir in "$stage_dir/lib" "$stage_dir"/lib/glibc-hwcaps/*; do
+        [[ ! -d "$library_dir" ]] || "${SKIPPY_PYTHON:-python3}" "$SCRIPT_DIR/native-library-aliases.py" "$library_dir"
+    done
 fi
 
 primary_library="lib/$primary_name"

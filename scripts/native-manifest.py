@@ -133,7 +133,9 @@ def write_manifest(args):
         raise ValueError("invalid native runtime rank")
     path = Path(output)
     root = path.parent.resolve(strict=True)
-    files = hashes(root, [*libraries, *licenses])
+    # Copies ld.so prefers on newer processors; no loader opens them by name.
+    hwcaps = sorted(path.relative_to(root).as_posix() for path in (root / "lib/glibc-hwcaps").rglob("*.so*"))
+    files = hashes(root, [*libraries, *hwcaps, *licenses])
     tool_hashes = hashes(root, tools)
     document = {
         "schema_version": 2,
