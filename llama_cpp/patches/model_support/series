@@ -50,3 +50,4 @@
 0050-skippy-read-native-shared-kv-pool-occupancy.patch
 0051-models-let-custom-graph-inputs-opt-into-graph-reuse.patch
 0052-skippy-require-steady-decode-to-reuse-its-graph.patch
+0053-llama-skip-rollback-inputs-that-a-graph-does-not-use.patch
