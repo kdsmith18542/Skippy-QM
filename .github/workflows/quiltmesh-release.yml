@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     name: Linux x86_64 ${{ matrix.variant }}
-    if: github.repository == 'kdsmith18542/skippy'
+    if: github.repository_owner == 'kdsmith18542'
     runs-on: ubuntu-24.04
     container: ${{ matrix.image }}
     timeout-minutes: 300
