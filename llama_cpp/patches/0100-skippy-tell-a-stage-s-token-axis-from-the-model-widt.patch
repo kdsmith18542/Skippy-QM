@@ -1,0 +1,60 @@
+From e955e30f950b803189d11c12fffab42d6294e683 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Thu, 24 Dec 2026 15:35:46 -0600
+Subject: [PATCH] skippy: tell a stage's token axis from the model
+ width
+
+The axis was guessed as the width when a microbatch had as many tokens as
+the model is wide and the hidden state had parallel residual streams, so
+the next reservation failed and the stage did not load.
+---
+ src/skippy/stage_realization.cpp        |  8 +++++---
+ src/skippy/tests/graph_build_inputs.cpp | 13 +++++++++++++
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/src/skippy/stage_realization.cpp b/src/skippy/stage_realization.cpp
+index 481528345..550d81074 100644
+--- a/src/skippy/stage_realization.cpp
++++ b/src/skippy/stage_realization.cpp
+@@ -49,9 +49,11 @@ void require_equal(
+ }
+ 
+ int32_t infer_token_axis(const ggml_tensor * tensor, uint32_t n_tokens) {
+-    // Canonical hidden-state tensors are normally [width, tokens]. Prefer that
+-    // axis when dimensions are ambiguous, then cover token-major auxiliaries.
+-    for (int32_t axis : {1, 0, 2, 3}) {
++    // Hidden states are [width, tokens] or [width, streams, tokens], so when
++    // several dimensions equal the token count the first one is the width: a
++    // microbatch is often as large as the model is wide. The first dimension
++    // comes last, for token-major auxiliaries.
++    for (int32_t axis : {1, 2, 3, 0}) {
+         if (axis < GGML_MAX_DIMS && tensor->ne[axis] == static_cast<int64_t>(n_tokens)) {
+             return axis;
+         }
+diff --git a/src/skippy/tests/graph_build_inputs.cpp b/src/skippy/tests/graph_build_inputs.cpp
+index 5aab920cd..0a3929d7e 100644
+--- a/src/skippy/tests/graph_build_inputs.cpp
++++ b/src/skippy/tests/graph_build_inputs.cpp
+@@ -139,6 +139,19 @@ static int check_prepared_export_token_axis() {
+     }
+     if (!rejected_missing_axis) return 105;
+     if (skippy_admitted_token_axis(&tensor, 8, 1) != 1) return 106;
++    // a microbatch as large as the model is wide, on parallel residual streams
++    tensor.ne[0] = 2048;
++    tensor.ne[1] = 4;
++    tensor.ne[2] = 2048;
++    if (skippy_activation_token_axis(&tensor, 2048, -1) != 2) return 107;
++    // the same on a plain hidden state
++    tensor.ne[1] = 2048;
++    tensor.ne[2] = 1;
++    if (skippy_activation_token_axis(&tensor, 2048, -1) != 1) return 108;
++    // a token-major auxiliary
++    tensor.ne[0] = 8;
++    tensor.ne[1] = 3;
++    if (skippy_activation_token_axis(&tensor, 8, -1) != 0) return 109;
+     return 0;
+ }
+ 
+-- 
+2.53.0
+
