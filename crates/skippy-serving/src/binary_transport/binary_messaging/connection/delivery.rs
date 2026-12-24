@@ -1,5 +1,5 @@
 use super::super::reply::reply_window_for_message;
-use super::super::reply::send_stage_reply;
+use super::super::reply::send_predicted_reply_upstream;
 use super::super::session_lifecycle::SessionAutoAlignObservation;
 use super::super::summary::BinaryMessageObservation;
 use super::super::telemetry::UpstreamReplyWriteSpan;
@@ -505,7 +505,8 @@ fn send_binary_prediction(
         direct_return::send_direct_prediction_return(return_stream, reply)
             .context("send direct predicted reply")?;
     } else {
-        send_stage_reply(io.upstream, reply).context("send fallback upstream predicted reply")?;
+        send_predicted_reply_upstream(config, io.upstream, reply)
+            .context("send fallback upstream predicted reply")?;
     }
     timing.upstream_reply_end_unix_nanos = Some(now_unix_nanos() as u64);
     let reply_write_ms = elapsed_ms(reply_started);
@@ -544,7 +545,7 @@ fn send_binary_prediction(
             direct_return::send_direct_prediction_return(return_stream, draft_reply)
                 .context("send direct DFlash draft reply")?;
         } else {
-            send_stage_reply(io.upstream, draft_reply)
+            send_predicted_reply_upstream(config, io.upstream, draft_reply)
                 .context("send fallback upstream DFlash draft reply")?;
         }
     }

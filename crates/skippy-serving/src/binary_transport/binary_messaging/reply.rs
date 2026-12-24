@@ -3,6 +3,7 @@ use crate::binary_transport::direct_return::PredictionReturnSinks;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use anyhow::ensure;
 use skippy_protocol::StageConfig;
 use skippy_protocol::StageTopology;
 use skippy_protocol::binary::StageReply;
@@ -92,6 +93,23 @@ fn take_prediction_return_sink(
     }
 }
 
+/// Sends predicted tokens upstream, for when there is no direct return.
+///
+/// Only the stage right after stage 0 may do this. From any later stage the
+/// reply would pass through other stages, which could read the tokens, so the
+/// request fails instead.
+pub(super) fn send_predicted_reply_upstream(
+    config: &StageConfig,
+    stream: &mut TcpStream,
+    reply: StageReply,
+) -> Result<()> {
+    ensure!(
+        config.stage_index <= 1,
+        "no prediction return connection; not sending tokens through other stages"
+    );
+    send_stage_reply(stream, reply)
+}
+
 pub(super) fn send_stage_reply(stream: &mut TcpStream, reply: StageReply) -> Result<()> {
     send_reply_message(stream, &reply).context("send stage reply")
 }
@@ -163,6 +181,35 @@ mod tests {
         let reply = reply_window_for_message(&message);
 
         assert_eq!(reply.window_id, 42);
+    }
+
+    /// Predicted tokens go upstream only when stage 0 is the next one.
+    #[test]
+    fn predicted_tokens_are_not_sent_through_other_stages() {
+        for (stage_index, sent) in [(1, true), (2, false)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut config = crate::binary_transport::stage_execution::prefix_cache_test_config();
+            config.stage_index = stage_index;
+            let reply = StageReply {
+                kind: WireReplyKind::PredictedToken,
+                predicted: 7,
+                predicted_tokens: vec![7],
+                native_mtp_draft: None,
+                window: Default::default(),
+                stats: StageReplyStats::default(),
+                log_probabilities: Vec::new(),
+            };
+
+            let result = send_predicted_reply_upstream(&config, &mut stream, reply);
+            drop(stream);
+            let mut received = Vec::new();
+            std::io::Read::read_to_end(&mut peer, &mut received).unwrap();
+
+            assert_eq!(result.is_ok(), sent, "stage {stage_index}");
+            assert_eq!(!received.is_empty(), sent, "stage {stage_index}");
+        }
     }
 
     #[test]
