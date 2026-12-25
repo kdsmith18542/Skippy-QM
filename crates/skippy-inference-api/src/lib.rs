@@ -15,6 +15,7 @@ mod guardrails;
 pub mod hooks;
 pub mod http_exchange;
 pub mod lifecycle;
+mod local_host;
 pub mod model_dispatch;
 pub mod models;
 pub mod realtime;
@@ -87,6 +88,7 @@ pub use lifecycle::{
     parse_single_client_nonce, parse_single_request_id, request_id_from_headers_or_generate,
     request_id_response_header,
 };
+pub use local_host::local_names_only;
 pub use models::{ModelId, ModelIdError, ModelMetadata, ModelObject, ModelTask, ModelsResponse};
 pub use receipts::{
     RECEIPT_CLIENT_KEY_HEADER, RECEIPT_ID_HEADER, RECEIPT_PARENT_HEADER, RECEIPT_SEED_HEADER,

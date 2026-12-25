@@ -92,7 +92,8 @@ pub async fn serve_models(
     backend: Arc<dyn InferenceBackend>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    axum::serve(listener, crate::router_for(backend))
+    let router = crate::local_names_only(crate::router_for(backend), listener.local_addr()?);
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
 }

@@ -89,6 +89,7 @@ impl Drop for ApiHandle {
 
 pub(super) fn spawn_api(listener: std::net::TcpListener, router: Router) -> Result<ApiHandle> {
     listener.set_nonblocking(true)?;
+    let router = skippy_inference_api::local_names_only(router, listener.local_addr()?);
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let thread = std::thread::Builder::new()
         .name("skippy-receipts-api".into())

@@ -162,6 +162,7 @@ pub(crate) async fn serve(args: ServeCommandArgs) -> Result<()> {
     registry.start_idle_reaper();
     let router = skippy_inference_api::router_for(models.backend())
         .merge(task_router(ServerState::new(registry, pdfium, max_bytes)));
+    let router = skippy_inference_api::local_names_only(router, bound);
     console::status(&format!("Serving local models at {bound}"))?;
     let shutdown = crate::shutdown_signal()?;
     if !args.prompt {

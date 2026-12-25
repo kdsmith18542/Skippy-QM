@@ -182,6 +182,7 @@ async fn serve_openai_router(
     router: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    let router = skippy_inference_api::local_names_only(router, listener.local_addr()?);
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),

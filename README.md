@@ -40,6 +40,9 @@ ways:
   stage workers do not require the Vulkan CLI tools.
 - Linux x86_64 packages hold two builds of ggml's CPU library, for SSE4.2 and
   for AVX2, and load the one the processor supports.
+- An HTTP server on a loopback address refuses requests whose `Host` is a public
+  name, so a web page cannot reach it through its own domain. A reverse proxy
+  must set `Host` to `localhost` or an IP address.
 - ONNX serving is an optional `onnx` feature of `skippy-cli`. Releases leave it
   out, because ONNX Runtime needs AVX as soon as the program starts.
 

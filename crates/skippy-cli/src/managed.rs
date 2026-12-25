@@ -120,7 +120,10 @@ pub async fn serve(args: ServerArgs, native_options: NativeRuntimeOptions) -> Re
     skippy_commands::console::status(&format!("Inference ready at {}", listener.local_addr()?))?;
     let shutdown = crate::shutdown_signal()?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let router = onnx::managed_router(registry.clone(), pdfium, max_bytes);
+    let router = skippy_inference_api::local_names_only(
+        onnx::managed_router(registry.clone(), pdfium, max_bytes),
+        listener.local_addr()?,
+    );
     let public = async move {
         axum::serve(listener, router)
             .with_graceful_shutdown(async move {

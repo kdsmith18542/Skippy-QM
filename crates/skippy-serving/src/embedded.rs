@@ -596,6 +596,7 @@ pub fn start_inference_router(bind_addr: SocketAddr, router: Router) -> Embedded
                 let mut status = task_status.lock().expect("server status lock poisoned");
                 status.state = EmbeddedState::Ready;
             }
+            let router = skippy_inference_api::local_names_only(router, listener.local_addr()?);
             axum::serve(
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),
