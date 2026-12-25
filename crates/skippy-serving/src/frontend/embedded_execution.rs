@@ -568,11 +568,8 @@ fn poll_direct_or_downstream_reply_with_timeouts(
         if remaining.is_zero() {
             break Err(timeout_error());
         }
-        downstream
-            .set_read_timeout(Some(remaining.min(peek_timeout)))
-            .map_err(openai_io_error)?;
-        if downstream_reply_available(downstream)? {
-            // `peek` only proves that the first byte has arrived. Tunnelled
+        if downstream_reply_waiting(downstream, remaining.min(peek_timeout))? {
+            // The check only proves that the first byte has arrived. Tunnelled
             // replies may be fragmented, so decode the complete frame under
             // the remainder of the bounded fallback deadline rather than the
             // short read timeout used for the availability check.
@@ -721,9 +718,41 @@ impl std::io::Read for SlicedReplyReader<'_> {
     }
 }
 
+/// Whether a downstream reply has started to arrive, without waiting for one:
+/// a direct reply that lands during this check is only seen after it. The
+/// kernel rounds a short read timeout up to whole clock ticks, several
+/// milliseconds each on many systems, so the check asks not to wait at all.
+/// The flag covers this one call and leaves clones of the socket blocking.
+#[cfg(unix)]
+fn downstream_reply_waiting(
+    downstream: &TcpStream,
+    _peek_timeout: Duration,
+) -> InferenceResult<bool> {
+    let mut byte = [std::mem::MaybeUninit::uninit()];
+    let peeked = socket2::SockRef::from(downstream)
+        .recv_with_flags(&mut byte, libc::MSG_PEEK | libc::MSG_DONTWAIT);
+    reply_started(peeked)
+}
+
+/// Windows has no per-call flag for this, so the check waits `peek_timeout`.
+#[cfg(not(unix))]
+fn downstream_reply_waiting(
+    downstream: &TcpStream,
+    peek_timeout: Duration,
+) -> InferenceResult<bool> {
+    downstream
+        .set_read_timeout(Some(peek_timeout))
+        .map_err(openai_io_error)?;
+    downstream_reply_available(downstream)
+}
+
 fn downstream_reply_available(downstream: &TcpStream) -> InferenceResult<bool> {
     let mut byte = [0u8; 1];
-    match downstream.peek(&mut byte) {
+    reply_started(downstream.peek(&mut byte))
+}
+
+fn reply_started(peeked: std::io::Result<usize>) -> InferenceResult<bool> {
+    match peeked {
         Ok(0) => Err(InferenceError::backend(
             "downstream closed before stage reply",
         )),
@@ -1065,6 +1094,56 @@ mod tests {
             "direct return wake took {max_wake_ms:.2}ms with a {}ms fallback poll; reply wait is polling, not event-driven",
             WIDE_FALLBACK_POLL.as_millis()
         );
+    }
+
+    /// The check of the downstream socket between waits holds no direct reply up.
+    #[cfg(unix)]
+    #[test]
+    fn direct_return_reply_is_not_held_up_by_the_downstream_check() {
+        const WIDE_PEEK: Duration = Duration::from_secs(2);
+        let hub = Arc::new(PredictionReturnHub::default());
+        let receiver = hub.register(75, 77).unwrap();
+        let (mut downstream, _peer) = connected_stream_pair();
+        let (mut sink_writer, sink_reader) = connected_stream_pair();
+        receiver.attach_opened_stream(sink_reader);
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            skippy_protocol::binary::send_reply_message(
+                &mut sink_writer,
+                &StageReply {
+                    kind: WireReplyKind::PredictedToken,
+                    predicted: 5,
+                    predicted_tokens: vec![5],
+                    log_probabilities: Vec::new(),
+                    native_mtp_draft: None,
+                    window: Default::default(),
+                    stats: StageReplyStats::default(),
+                },
+            )
+            .unwrap();
+            sink_writer
+        });
+
+        let started = Instant::now();
+        let reply = poll_direct_or_downstream_reply_with_timeouts(
+            &mut downstream,
+            &receiver,
+            &[WireReplyKind::PredictedToken],
+            Duration::from_millis(1),
+            WIDE_PEEK,
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        sender.join().unwrap();
+
+        assert_eq!(reply.predicted, 5);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the reply took {elapsed:?} with a {WIDE_PEEK:?} peek interval"
+        );
+        assert_eq!(downstream.read_timeout().unwrap(), None);
     }
 
     /// A cancelled request stops waiting for a stage that will never reply.
