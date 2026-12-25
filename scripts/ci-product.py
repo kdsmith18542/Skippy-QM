@@ -160,7 +160,7 @@ def package(host, runtime, host_input, runtime_input):
         artifacts.copy_tree(host_dir, product)
         (product / "provenance.json").unlink()
         artifacts.copy_tree(runtime_dir, product / "native-runtimes" / variant)
-        for name in ("LICENSE", "NOTICE"):
+        for name in ("LICENSE", "LICENSE-APACHE", "LICENSING.md", "NOTICE"):
             if Path(name).is_file():
                 shutil.copy(name, product / name)
         artifacts.receipt(product, "product", host["target"], variant)

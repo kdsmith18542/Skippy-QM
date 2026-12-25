@@ -3,9 +3,10 @@
 > **QuiltMesh fork.** This branch is the pinned Skippy build used by
 > [QuiltMesh](https://github.com/kdsmith18542/quiltmesh) for donor stage
 > chains. It follows [Mesh-LLM/skippy](https://github.com/Mesh-LLM/skippy)
-> v0.80.18 and keeps the upstream Apache-2.0 license. Fork-specific changes
-> and issues belong in QuiltMesh; the guides below are upstream's and apply
-> except where noted.
+> v0.80.18. The fork is licensed under AGPL-3.0-or-later, and upstream's code
+> stays under its own terms ([LICENSING.md](LICENSING.md)). Fork-specific
+> changes and issues belong in QuiltMesh; the guides below are upstream's and
+> apply except where noted.
 
 Skippy is an AI inference engine for local and distributed workloads. It is the inference engine that powers Mesh LLM.
 

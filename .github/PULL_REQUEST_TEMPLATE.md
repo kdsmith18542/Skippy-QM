@@ -64,4 +64,4 @@ when satisfied. Additional criteria in this section must also be checked.
 Record validation evidence or explain why checks do not apply above. -->
 
 - [ ] I ran the relevant local checks, or explained why they do not apply.
-- [ ] I agree to license my contributions under the Apache License, Version 2.0.
+- [ ] I agree to license my contributions under the terms in LICENSING.md.
