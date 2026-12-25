@@ -27,6 +27,14 @@ ways:
   layer ranges.
 - `plan-split --source-sha256` takes the digest of a model the caller has
   already checked, so planning does not read the whole file.
+- Only stage 0 and the final stage handle token IDs: the stages between them
+  get zeros and masked guesses, and predicted tokens never return through them.
+- The first stage waits for a loading downstream as long as
+  `--downstream-connect-timeout-secs` says.
+- Qwen4 runs as a stage chain: its pre-tokenizer, parallel residual streams and
+  rollback inputs are handled.
+- A final stage that does not draft with the model's MTP head leaves the head
+  out of memory.
 - Hardware profiling skips `vulkaninfo` when Vulkan is declared explicitly, so
   stage workers do not require the Vulkan CLI tools.
 - Linux x86_64 packages hold two builds of ggml's CPU library, for SSE4.2 and
