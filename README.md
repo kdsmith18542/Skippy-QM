@@ -1,4 +1,4 @@
-# Skippy
+# Skippy-QM
 
 > **QuiltMesh fork.** This branch is the pinned Skippy build used by
 > [QuiltMesh](https://github.com/kdsmith18542/quiltmesh) for donor stage
