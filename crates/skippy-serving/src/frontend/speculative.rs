@@ -294,6 +294,7 @@ mod standalone_speculative_config_tests {
             (vec![], vec![7, 7, 7]),
             (vec![1, 2], vec![1, 2, 7]),
             (vec![1, 2, 3], vec![1, 2, 3]),
+            (vec![1, 2, 3, 4], vec![1, 2, 3]),
         ] {
             let mut proposals = guesses;
             fill_proposals(&mut proposals, 7, 3);
@@ -302,7 +303,7 @@ mod standalone_speculative_config_tests {
         }
         let mut proposals = vec![1, 2];
         fill_proposals(&mut proposals, 7, 1);
-        assert_eq!(proposals, [1, 2]);
+        assert_eq!(proposals, [1]);
     }
 
     #[test]
@@ -1279,12 +1280,10 @@ pub(super) fn verify_inputs_for_proposals(current: i32, proposals: &[i32]) -> Ve
     tokens
 }
 
-/// Pads `proposals` to `width` guesses. The filler repeats the current token;
-/// when the target does pick that, the guess was right.
+/// Pads or cuts `proposals` to `width` guesses. The filler repeats the current
+/// token; when the target does pick that, the guess was right.
 pub(super) fn fill_proposals(proposals: &mut Vec<i32>, current: i32, width: usize) {
-    if proposals.len() < width {
-        proposals.resize(width, current);
-    }
+    proposals.resize(width, current);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
