@@ -148,6 +148,30 @@ mod tests {
     }
 
     #[test]
+    fn a_message_reaches_the_stream_in_one_write() {
+        let writes = |send: &dyn Fn(&mut CountingWriter) -> std::io::Result<()>| {
+            let mut writer = CountingWriter {
+                bytes: Vec::new(),
+                calls: Rc::new(Cell::new(0)),
+            };
+            let sent = send(&mut writer).is_ok();
+            (sent, writer.calls.get())
+        };
+        let stats = StageReplyStats::default();
+        let mut message = StageWireMessage::receipts(vec![1; 40]);
+        assert_eq!(writes(&|w| send_reply_ack(w)), (true, 1));
+        assert_eq!(writes(&|w| send_reply_predicted(w, 7)), (true, 1));
+        assert_eq!(
+            writes(&|w| send_reply_predicted_tokens_with_stats(w, &[7, 8], stats)),
+            (true, 1)
+        );
+        assert_eq!(writes(&|w| write_stage_message(w, &message)), (true, 1));
+        // A message that is refused half way sends nothing.
+        message.token_count += 1;
+        assert_eq!(writes(&|w| write_stage_message(w, &message)), (false, 0));
+    }
+
+    #[test]
     fn reply_round_trips() {
         let mut bytes = Vec::new();
         send_reply_predicted(&mut bytes, 42).unwrap();

@@ -97,7 +97,7 @@ pub fn send_reply_predicted_with_tokens_and_stats(
 }
 
 pub fn send_reply_predicted_with_tokens_window_and_stats(
-    mut writer: impl Write,
+    writer: impl Write,
     predicted: i32,
     predicted_tokens: &[i32],
     window: StageReplyWindow,
@@ -106,15 +106,17 @@ pub fn send_reply_predicted_with_tokens_window_and_stats(
     if predicted_tokens.len() > MAX_STAGE_PREDICTED_TOKENS {
         return Err(invalid_input("too many predicted tokens"));
     }
-    write_reply_header(
-        &mut writer,
-        WireReplyKind::PredictedToken,
-        predicted,
-        predicted_tokens,
-        window,
-    )?;
-    write_native_mtp_draft(&mut writer, None, window.draft_follows)?;
-    write_reply_stats(&mut writer, stats)
+    write_whole(writer, |writer| {
+        write_reply_header(
+            &mut *writer,
+            WireReplyKind::PredictedToken,
+            predicted,
+            predicted_tokens,
+            window,
+        )?;
+        write_native_mtp_draft(&mut *writer, None, window.draft_follows)?;
+        write_reply_stats(writer, stats)
+    })
 }
 
 pub fn send_reply_predicted_tokens_with_stats(
@@ -131,7 +133,7 @@ pub fn send_reply_predicted_tokens_with_stats(
 }
 
 pub fn send_reply_predicted_tokens_with_window_and_stats(
-    mut writer: impl Write,
+    writer: impl Write,
     predicted_tokens: &[i32],
     window: StageReplyWindow,
     stats: StageReplyStats,
@@ -140,19 +142,43 @@ pub fn send_reply_predicted_tokens_with_window_and_stats(
         return Err(invalid_input("too many predicted tokens"));
     }
     let predicted = predicted_tokens.first().copied().unwrap_or(0);
-    write_reply_header(
-        &mut writer,
-        WireReplyKind::PredictedTokens,
-        predicted,
-        predicted_tokens,
-        window,
-    )?;
-    write_native_mtp_draft(&mut writer, None, window.draft_follows)?;
-    write_reply_stats(&mut writer, stats)
+    write_whole(writer, |writer| {
+        write_reply_header(
+            &mut *writer,
+            WireReplyKind::PredictedTokens,
+            predicted,
+            predicted_tokens,
+            window,
+        )?;
+        write_native_mtp_draft(&mut *writer, None, window.draft_follows)?;
+        write_reply_stats(writer, stats)
+    })
 }
 
 /// Serialize a typed stage reply, including its bounded optional readout scores.
-pub fn send_reply_message(mut writer: impl Write, reply: &StageReply) -> io::Result<()> {
+pub fn send_reply_message(writer: impl Write, reply: &StageReply) -> io::Result<()> {
+    write_whole(writer, |writer| encode_reply_message(writer, reply))
+}
+
+/// Runs `encode` on a buffer in front of `writer`. Sockets here send without
+/// delay, so each small field written straight to one would be its own packet
+/// and system call; anything carrying the stream would see a message arrive in
+/// pieces. If `encode` fails, what is still buffered is dropped.
+fn write_whole<W: Write>(
+    writer: W,
+    encode: impl FnOnce(&mut io::BufWriter<W>) -> io::Result<()>,
+) -> io::Result<()> {
+    const BUFFER_BYTES: usize = 64 << 10;
+    let mut writer = io::BufWriter::with_capacity(BUFFER_BYTES, writer);
+    let result = encode(&mut writer).and_then(|()| writer.flush());
+    if result.is_err() {
+        // Dropping the buffered writer would send it.
+        let _ = writer.into_parts();
+    }
+    result
+}
+
+fn encode_reply_message(mut writer: impl Write, reply: &StageReply) -> io::Result<()> {
     if reply.predicted_tokens.len() > MAX_STAGE_PREDICTED_TOKENS {
         return Err(invalid_input("too many predicted tokens"));
     }
@@ -343,7 +369,11 @@ fn read_native_mtp_draft(mut reader: impl Read) -> io::Result<(Option<StageNativ
 }
 
 /// Serialize a validated current-generation stage message and its sidebands.
-pub fn write_stage_message(mut writer: impl Write, message: &StageWireMessage) -> io::Result<()> {
+pub fn write_stage_message(writer: impl Write, message: &StageWireMessage) -> io::Result<()> {
+    write_whole(writer, |writer| encode_stage_message(writer, message))
+}
+
+fn encode_stage_message(mut writer: impl Write, message: &StageWireMessage) -> io::Result<()> {
     if message.estimated_wire_bytes() > crate::MAX_STAGE_FRAME_BYTES {
         return Err(invalid_input("stage message exceeds frame budget"));
     }
