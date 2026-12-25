@@ -88,7 +88,7 @@ def description(candidate, release=None):
         "builds and smoke results. No additional live-model inference battery was run.\n\n"
         "## Acceptance criteria\n\n"
         "- [x] I ran the relevant local checks, or explained why they do not apply.\n"
-        "- [x] I agree to license my contributions under the Apache License, Version 2.0.\n"
+        "- [x] I agree to license my contributions under the terms in LICENSING.md.\n"
     )
 
 

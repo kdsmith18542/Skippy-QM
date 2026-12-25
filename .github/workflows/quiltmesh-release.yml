@@ -68,7 +68,7 @@ jobs:
           bundle="skippy-${GITHUB_REF_NAME}-linux-x86_64-${{ matrix.variant }}"
           scripts/package-native-runtime.sh --build --backend "${{ matrix.variant }}" \
             --no-model-package-tool --out "stage/$bundle/native-runtimes"
-          cp target/release/skippy LICENSE "stage/$bundle/"
+          cp target/release/skippy LICENSE LICENSE-APACHE LICENSING.md "stage/$bundle/"
           "stage/$bundle/skippy" --version
           # Nothing may need a newer glibc than scripts/linux-glibc-floor.txt declares.
           find "stage/$bundle" -type f \( -name skippy -o -name '*.so*' \) -print0 |

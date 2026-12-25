@@ -33,7 +33,7 @@ if [[ "$event" == "pull_request" ]] \
         reason="graph-sensitive-path"
         break
         ;;
-      AGENTS.md | CONTRIBUTING.md | LICENSE | NOTICE | README.md | RELEASE.md | \
+      AGENTS.md | CONTRIBUTING.md | LICENSE | LICENSE-APACHE | LICENSING.md | NOTICE | README.md | RELEASE.md | \
       docs/* | crates/* | skippy-api-rs/* | tools/* | ci/* | .github/* | \
       clippy.toml | rustfmt.toml | .gitignore | .gitattributes)
         ;;
