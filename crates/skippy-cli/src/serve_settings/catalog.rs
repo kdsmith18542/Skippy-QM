@@ -925,6 +925,13 @@ pub const OPTIONS: &[OptionSpec] = &[
         "Outstanding speculative-token budget; zero uses pipeline depth",
     ),
     option(
+        "verify-fill",
+        "speculative",
+        "spec.verify_window.fill",
+        Kind::Bool,
+        "Make every pass verify the maximum window, so its time does not show how many tokens were guessed",
+    ),
+    option(
         "draft-acceptance-threshold",
         "speculative",
         "spec.draft_acceptance_threshold",

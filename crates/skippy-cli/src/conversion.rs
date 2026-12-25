@@ -520,6 +520,7 @@ mod tests {
                 pipeline_depth: 2,
                 runahead_max_tokens: 0,
                 runahead_auto: false,
+                fill: false,
             },
             ..SpeculativeDecodeConfig::default()
         }

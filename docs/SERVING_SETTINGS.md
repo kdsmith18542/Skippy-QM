@@ -605,6 +605,7 @@ and Responses) or the legacy `reasoning_budget_tokens`, `thinking_budget_tokens`
 | `--verify-max-tokens` | `verify_max_tokens` | Maximum verification window |
 | `--verify-pipeline-depth` | `verify_pipeline_depth` | Maximum outstanding verification windows |
 | `--verify-runahead-max-tokens` | `verify_runahead_max_tokens` | Outstanding speculative-token budget; zero uses pipeline depth |
+| `--verify-fill` | `verify_fill` | Make every pass verify the maximum window, so its time does not show how many tokens were guessed |
 | `--draft-acceptance-threshold` | `draft_acceptance_threshold` | Minimum accepted fraction of a draft window |
 | `--draft-split-probability` | `draft_split_probability` | Probability of splitting a draft proposal |
 | `--speculative-config` | `speculative_config` | See `skippy serve --help` for values and defaults. |

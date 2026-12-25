@@ -24,7 +24,7 @@ use crate::frontend::embedded_execution::{StaleWindowDiscard, VerifyRetirement};
 use crate::frontend::inference_receipts::SampledTokens;
 use crate::frontend::request::wire_sampling_config;
 use crate::frontend::speculative::{
-    InferenceSpeculativeStats, classify_verify_window_with_threshold,
+    InferenceSpeculativeStats, classify_verify_window_with_threshold, fill_proposals,
     propose_configured_ngram_tokens, verify_checkpoint_no_longer_needed,
     verify_inputs_for_proposals,
 };

@@ -82,12 +82,23 @@ impl DecodeLoop<'_, '_> {
         // one would be rejected.
         let readable = !self.request.withholds_token_ids(self.backend.kv.is_some())
             || self.request.can_seal_guesses();
-        self.draft.propose_classic(
+        let mut proposal = self.draft.propose_classic(
             self.tokens.current,
             &self.tokens.context,
             if readable { remaining } else { 0 },
             self.request.ngram_max,
-        )
+        )?;
+        let window = &self.draft.speculative.verify_window;
+        if window.fill {
+            let room = (self.request.config.ctx_size as usize)
+                .saturating_sub(self.prefill_token_count + self.tokens.decoded);
+            fill_proposals(
+                &mut proposal.tokens,
+                self.tokens.current,
+                window.max_tokens.min(room),
+            );
+        }
+        Ok(proposal)
     }
 
     pub(super) fn verify_classic_draft(

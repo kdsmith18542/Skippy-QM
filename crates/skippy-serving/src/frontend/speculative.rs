@@ -136,6 +136,12 @@ pub struct VerifyWindowConfig {
     /// `super::runahead_search` for why it is searched and not computed.
     #[serde(default)]
     pub runahead_auto: bool,
+    /// Make every pass verify `max_tokens` positions, with made-up guesses
+    /// where the proposer has none. The time a pass takes then does not show
+    /// how predictable the text is. The target rejects a made-up guess like
+    /// any wrong one, so replies stay the same.
+    #[serde(default)]
+    pub fill: bool,
 }
 
 impl Default for SpeculativeDecodeConfig {
@@ -159,6 +165,7 @@ impl Default for SpeculativeDecodeConfig {
                 pipeline_depth: 1,
                 runahead_max_tokens: 0,
                 runahead_auto: false,
+                fill: false,
             },
             ngram_fallback_draft: false,
             draft_acceptance_threshold: 0.0,
@@ -228,6 +235,19 @@ impl SpeculativeDecodeConfig {
                 "verify window requires 0 < min_tokens <= max_tokens and 0 < pipeline_depth <= {MAX_VERIFY_WINDOW_PIPELINE_DEPTH}"
             );
         }
+        if self.verify_window.fill
+            && (self.ngram.is_none()
+                || self.native_mtp.enabled
+                || self.verify_window.pipeline_depth > 1
+                || self.verify_window.runahead_max_tokens > 0
+                || self.verify_window.runahead_auto
+                || self.draft_acceptance_threshold > 0.0
+                || self.draft_split_probability > 0.0)
+        {
+            bail!(
+                "verify window fill requires a standalone N-gram proposer, one window at a time, and no acceptance threshold or draft splitting"
+            );
+        }
         if self.ngram_fallback_draft {
             if self.ngram.is_none() {
                 bail!("ngram_fallback_draft requires an N-gram proposer to fall back from");
@@ -267,6 +287,52 @@ impl SpeculativeDecodeConfig {
 #[cfg(test)]
 mod standalone_speculative_config_tests {
     use super::*;
+
+    #[test]
+    fn fill_pads_a_proposal_to_the_window() {
+        for (guesses, want) in [
+            (vec![], vec![7, 7, 7]),
+            (vec![1, 2], vec![1, 2, 7]),
+            (vec![1, 2, 3], vec![1, 2, 3]),
+        ] {
+            let mut proposals = guesses;
+            fill_proposals(&mut proposals, 7, 3);
+            assert_eq!(proposals, want);
+            assert_eq!(verify_inputs_for_proposals(7, &proposals).len(), 3);
+        }
+        let mut proposals = vec![1, 2];
+        fill_proposals(&mut proposals, 7, 1);
+        assert_eq!(proposals, [1, 2]);
+    }
+
+    #[test]
+    fn a_made_up_guess_commits_only_what_the_target_picked() {
+        let decision =
+            classify_verify_window(&[7, 7, 7], &[9], 0, 16, |_| Ok(false)).expect("decision");
+        assert_eq!(decision.commit_count, 1);
+        let last = classify_verify_window(&[7, 7, 7], &[7, 7, 9], 15, 16, |_| Ok(false))
+            .expect("decision");
+        assert_eq!(last.commit_count, 1);
+    }
+
+    #[test]
+    fn fill_needs_a_plan_whose_every_pass_it_controls() {
+        let mut config = SpeculativeDecodeConfig::default();
+        config.verify_window.fill = true;
+        assert!(config.validate().is_err());
+        config.ngram = Some(NgramProposalConfig {
+            kind: NgramProposerKind::Suffix,
+            min_ngram: 3,
+            max_ngram: 32,
+            max_proposal_tokens: 3,
+        });
+        config.validate().expect("standalone N-gram plan");
+        config.verify_window.pipeline_depth = 2;
+        assert!(config.validate().is_err());
+        config.verify_window.pipeline_depth = 1;
+        config.draft_acceptance_threshold = 0.5;
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn speculative_frontend_plan_accepts_draft_probability_controls() {
@@ -1211,6 +1277,14 @@ pub(super) fn verify_inputs_for_proposals(current: i32, proposals: &[i32]) -> Ve
     tokens.push(current);
     tokens.extend(proposals.iter().take(proposals.len().saturating_sub(1)));
     tokens
+}
+
+/// Pads `proposals` to `width` guesses. The filler repeats the current token;
+/// when the target does pick that, the guess was right.
+pub(super) fn fill_proposals(proposals: &mut Vec<i32>, current: i32, width: usize) {
+    if proposals.len() < width {
+        proposals.resize(width, current);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
