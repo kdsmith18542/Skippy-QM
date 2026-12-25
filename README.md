@@ -36,6 +36,10 @@ ways:
   rollback inputs are handled.
 - A final stage that does not draft with the model's MTP head leaves the head
   out of memory.
+- `--verify-fill` makes every speculative pass check the same number of tokens,
+  so the time a pass takes does not show how predictable the text is.
+- Each verify window has its own guess mask, and a server on a loopback address
+  refuses requests that name a public host.
 - Hardware profiling skips `vulkaninfo` when Vulkan is declared explicitly, so
   stage workers do not require the Vulkan CLI tools.
 - Linux x86_64 packages hold two builds of ggml's CPU library, for SSE4.2 and
