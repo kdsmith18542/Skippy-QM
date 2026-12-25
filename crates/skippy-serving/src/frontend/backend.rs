@@ -41,8 +41,8 @@ use crate::frontend::generation::generation_event_to_completion_chunk;
 use crate::frontend::generation::generation_event_to_inference_event;
 use crate::frontend::generation::generation_queue_timeout_error;
 use crate::frontend::generation::generation_response_from_generated_text;
-use crate::frontend::generation::take_token_ids;
 use crate::frontend::generation::template_exposes_reasoning;
+use crate::frontend::generation::token_ids_event;
 use crate::frontend::generation::{generation_ids, run_blocking_generation_worker};
 use crate::frontend::request::{
     apply_chat_request_defaults, apply_completion_request_defaults, chat_sampling_config,
@@ -1251,10 +1251,8 @@ impl StageOpenAiBackend {
                     if context.is_cancelled() {
                         return Err(InferenceError::backend("stream receiver cancelled"));
                     }
-                    if let Some(ids) = token_feed.as_ref().map(take_token_ids)
-                        && !ids.is_empty()
-                    {
-                        sender.send(Ok(GenerationStreamEvent::TokenIds(ids)), &context)?;
+                    if let Some(event) = token_ids_event(token_feed.as_ref()) {
+                        sender.send(Ok(event), &context)?;
                     }
                     let events = if let Some(parser) = chat_stream_parser.as_mut() {
                         parser.push_delta(chunk)?
@@ -1275,6 +1273,14 @@ impl StageOpenAiBackend {
                 Ok(mut output) => {
                     output.queue_wait_ms = admission_wait_ms;
                     backend.observe_generation_completed(&output, demand);
+                    // Tokens that completed no text, such as the first bytes of
+                    // a character the length limit cut off, had no chunk to
+                    // travel ahead of.
+                    if let Some(event) = token_ids_event(token_feed.as_ref())
+                        && sender.send_terminal(Ok(event)).is_err()
+                    {
+                        return;
+                    }
                     let finish_reason = if let Some(parser) = chat_stream_parser.as_mut() {
                         match parser.finish(&output.text, output.finish_reason) {
                             Ok((events, reason)) => {

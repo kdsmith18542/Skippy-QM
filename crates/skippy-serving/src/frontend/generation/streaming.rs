@@ -337,7 +337,15 @@ pub(in crate::frontend) fn generation_event_to_completion_chunk(
 /// Generated token IDs not yet sent to the caller.
 pub(in crate::frontend) type TokenFeed = std::sync::Arc<std::sync::Mutex<Vec<i32>>>;
 
-pub(in crate::frontend) fn take_token_ids(feed: &TokenFeed) -> Vec<i32> {
+/// The event that reports the token IDs still waiting in `feed`, if any.
+pub(in crate::frontend) fn token_ids_event(
+    feed: Option<&TokenFeed>,
+) -> Option<GenerationStreamEvent> {
+    let ids = take_token_ids(feed?);
+    (!ids.is_empty()).then_some(GenerationStreamEvent::TokenIds(ids))
+}
+
+fn take_token_ids(feed: &TokenFeed) -> Vec<i32> {
     std::mem::take(
         &mut *feed
             .lock()
@@ -873,6 +881,32 @@ mod token_id_tests {
         let mut all: Vec<i32> = seen.iter().flat_map(|(_, ids)| ids.clone()).collect();
         all.extend(take_token_ids(&feed));
         assert_eq!(all, vec![1, 2]);
+    }
+
+    #[test]
+    fn token_ids_without_text_wait_for_the_end_of_the_reply() {
+        let feed = TokenFeed::default();
+        let mut chunks = 0;
+        let mut collector = TextGenerationCollector::without_model(Vec::new(), |_: &str| {
+            chunks += 1;
+            Ok(())
+        })
+        .unwrap()
+        .with_token_feed(Some(feed.clone()));
+        // The first bytes of a four-byte character, cut off by the length limit.
+        collector.push_piece(1, &[0xf0, 0x9f]).unwrap();
+        collector.push_piece(2, &[0xa6]).unwrap();
+        collector
+            .finish(1, GenerationCacheStats::default())
+            .unwrap();
+
+        assert_eq!(chunks, 0);
+        let Some(GenerationStreamEvent::TokenIds(ids)) = token_ids_event(Some(&feed)) else {
+            panic!("the tokens are still waiting");
+        };
+        assert_eq!(ids, vec![1, 2]);
+        assert!(token_ids_event(Some(&feed)).is_none());
+        assert!(token_ids_event(None).is_none());
     }
 
     #[test]
