@@ -44,8 +44,9 @@ impl GuessKey {
         Ok(Self(key))
     }
 
-    /// Masks the window's ids and marks the message as sealed. Every pass of
-    /// a request has its own decode step, so no pad is used twice.
+    /// Masks the window's ids and marks the message as sealed. Windows sent
+    /// ahead of their verdicts can share a decode step but not a window id,
+    /// so no pad is used twice.
     pub(crate) fn seal(&self, message: &mut StageWireMessage) {
         self.mask(message);
         message.state.current_token = 0;
@@ -62,6 +63,7 @@ impl GuessKey {
     fn mask(&self, message: &mut StageWireMessage) {
         let mut hasher = blake3::Hasher::new_keyed(&self.0);
         hasher.update(&message.state.decode_step.to_le_bytes());
+        hasher.update(&message.state.seq_id.to_le_bytes());
         let mut pad = hasher.finalize_xof();
         for token in &mut message.tokens {
             let mut bytes = [0; 4];
@@ -112,5 +114,18 @@ mod tests {
         key.seal(&mut first);
         key.seal(&mut second);
         assert_ne!(first.tokens, second.tokens);
+    }
+
+    #[test]
+    fn windows_that_share_a_decode_step_have_different_pads() {
+        let key = GuessKey::random();
+        let (mut rejected, mut retried) = (window(5), window(5));
+        rejected.state.seq_id = 1;
+        retried.state.seq_id = 2;
+        key.seal(&mut rejected);
+        key.seal(&mut retried);
+        assert_ne!(rejected.tokens, retried.tokens);
+        key.open(&mut retried);
+        assert_eq!(retried.tokens, window(5).tokens);
     }
 }
