@@ -1,6 +1,7 @@
 name: QuiltMesh release
 # Builds the Linux bundles QuiltMesh pins by SHA-256. A qm-v* tag makes a draft
-# release; publishing it is a manual step.
+# release; publishing it is a manual step. The builds run on Ubuntu 22.04, whose
+# glibc 2.35 is then the oldest a user can have (Ubuntu 22.04, Debian 12).
 on:
   push:
     tags: ['qm-v*']
@@ -18,11 +19,11 @@ jobs:
       matrix:
         include:
           - variant: cpu
-            image: ubuntu:24.04
+            image: ubuntu:22.04
           - variant: vulkan
-            image: ubuntu:24.04
+            image: ubuntu:22.04
           - variant: cuda
-            image: nvidia/cuda:12.9.2-devel-ubuntu24.04@sha256:420850a3fd665171b3f1fd08946c51d50468d732a46d6c42345ea04444755048
+            image: nvidia/cuda:12.9.2-devel-ubuntu22.04@sha256:e0203e3a0d3d02b05f4210867b973b7f48997c71bc99b994f2bd350ee60f77a1
     env:
       # Consumer GPUs only: GTX 10, GTX 16/RTX 20, RTX 30, 40 and 50.
       LLAMA_STAGE_CUDA_ARCHITECTURES: '61;75;86;89;120'
@@ -36,7 +37,14 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential ca-certificates clang cmake curl git libclang-dev libcurl4-openssl-dev \
-            libssl-dev libzstd-dev lld mold ninja-build patchelf pkg-config python3 rustup xz-utils zlib1g-dev
+            libssl-dev libzstd-dev lld mold ninja-build patchelf pkg-config python3 xz-utils zlib1g-dev
+          # Ubuntu 22.04 has no rustup package.
+          curl --fail --silent --show-error --location --retry 3 --output /tmp/rustup-init \
+            https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+          echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/rustup-init" | sha256sum --check
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -62,6 +70,10 @@ jobs:
             --no-model-package-tool --out "stage/$bundle/native-runtimes"
           cp target/release/skippy LICENSE "stage/$bundle/"
           "stage/$bundle/skippy" --version
+          # Nothing may need a newer glibc than scripts/linux-glibc-floor.txt declares.
+          find "stage/$bundle" -type f \( -name skippy -o -name '*.so*' \) -print0 |
+            xargs -0 -n1 python3 scripts/native-inspect.py verify-host-dependencies \
+              --no-import-policy --max-glibc declared --report /tmp/inspect.json
           mkdir dist
           tar -C stage -czf "dist/$bundle.tar.gz" "$bundle"
           (cd dist && sha256sum "$bundle.tar.gz" > "$bundle.tar.gz.sha256")
@@ -70,9 +82,39 @@ jobs:
           name: ${{ matrix.variant }}
           path: dist/*
           if-no-files-found: error
+  start:
+    name: Start on ${{ matrix.image }}
+    needs: build
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'debian:12']
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cpu
+          path: dist
+      - name: Resolve every library and start
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends libgomp1 libstdc++6
+          tar -xzf dist/*.tar.gz
+          cd skippy-*/
+          export LD_LIBRARY_PATH="$(echo "$PWD"/native-runtimes/*/lib)"
+          find . -type f \( -name skippy -o -name '*.so*' \) | while read -r file; do
+            # ldd reports a missing symbol version on stderr and still exits 0.
+            if ldd "$file" 2>&1 | grep 'not found'; then exit 1; fi
+          done
+          unset LD_LIBRARY_PATH
+          ./skippy --version
+          ./skippy --runtime-bundle native-runtimes/*/ doctor
   draft:
     name: Draft release
-    needs: build
+    needs: [build, start]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

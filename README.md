@@ -36,8 +36,9 @@ ways:
 
 Releases are Linux x86_64 builds for CPU, Vulkan and CUDA 12 (GTX 10 through
 RTX 50, without NCCL), made by
-[`quiltmesh-release.yml`](.github/workflows/quiltmesh-release.yml). Windows,
-macOS and ROCm builds remain upstream's.
+[`quiltmesh-release.yml`](.github/workflows/quiltmesh-release.yml). They need
+glibc 2.35 (Ubuntu 22.04, Debian 12) or newer and `libgomp1`. Windows, macOS and
+ROCm builds remain upstream's.
 
 ## Build and run
 
