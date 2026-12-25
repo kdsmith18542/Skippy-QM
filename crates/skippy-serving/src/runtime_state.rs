@@ -24,6 +24,7 @@ pub(crate) use frame_operations::slice_activation_frame;
 pub(crate) mod lane_admission;
 mod lane_lifecycle;
 pub mod lifecycle;
+mod mtp_residency;
 pub mod panic_recovery;
 mod receipt_turns;
 mod resident_prefix;
@@ -655,6 +656,9 @@ pub(crate) fn runtime_config_from_stage_config(
         .map(u32::try_from)
         .transpose()
         .with_context(|| format!("n_threads_batch exceeds u32 for {}", config.stage_id))?;
+    let residency =
+        mtp_residency::stage_residency(config, overrides.mtp_source == MtpSource::Integrated)
+            .with_context(|| format!("resident tensors for {}", config.stage_id))?;
     Ok(RuntimeConfig {
         stage_index: config.stage_index,
         layer_start: config.layer_start,
@@ -726,8 +730,8 @@ pub(crate) fn runtime_config_from_stage_config(
         } else {
             overrides.recurrent_rollback_tokens
         },
-        resident_tensor_names: config.resident_tensor_names.clone(),
-        execution_contract: config.execution_contract.clone(),
+        resident_tensor_names: residency.resident_tensor_names,
+        execution_contract: residency.execution_contract,
         activation_import_identities: config.activation_import_identities.clone(),
         activation_import_bindings: config.activation_import_bindings.clone(),
         activation_export_identities: config.activation_export_identities.clone(),
