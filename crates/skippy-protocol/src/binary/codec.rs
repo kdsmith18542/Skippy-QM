@@ -106,7 +106,7 @@ pub fn send_reply_predicted_with_tokens_window_and_stats(
     if predicted_tokens.len() > MAX_STAGE_PREDICTED_TOKENS {
         return Err(invalid_input("too many predicted tokens"));
     }
-    write_whole(writer, |writer| {
+    write_whole(writer, REPLY_BYTES, |writer| {
         write_reply_header(
             &mut *writer,
             WireReplyKind::PredictedToken,
@@ -142,7 +142,7 @@ pub fn send_reply_predicted_tokens_with_window_and_stats(
         return Err(invalid_input("too many predicted tokens"));
     }
     let predicted = predicted_tokens.first().copied().unwrap_or(0);
-    write_whole(writer, |writer| {
+    write_whole(writer, REPLY_BYTES, |writer| {
         write_reply_header(
             &mut *writer,
             WireReplyKind::PredictedTokens,
@@ -157,25 +157,27 @@ pub fn send_reply_predicted_tokens_with_window_and_stats(
 
 /// Serialize a typed stage reply, including its bounded optional readout scores.
 pub fn send_reply_message(writer: impl Write, reply: &StageReply) -> io::Result<()> {
-    write_whole(writer, |writer| encode_reply_message(writer, reply))
+    write_whole(writer, REPLY_BYTES, |writer| {
+        encode_reply_message(writer, reply)
+    })
 }
 
-/// Runs `encode` on a buffer in front of `writer`. Sockets here send without
-/// delay, so each small field written straight to one would be its own packet
-/// and system call; anything carrying the stream would see a message arrive in
-/// pieces. If `encode` fails, what is still buffered is dropped.
-fn write_whole<W: Write>(
-    writer: W,
-    encode: impl FnOnce(&mut io::BufWriter<W>) -> io::Result<()>,
+/// Room for an ordinary reply; a longer one grows the buffer.
+const REPLY_BYTES: usize = 512;
+
+/// Runs `encode` on a buffer of about `size` bytes, then hands `writer` the whole
+/// message. Sockets here send without delay, so each small field written straight
+/// to one would be its own packet and system call. If `encode` fails, `writer`
+/// gets nothing.
+fn write_whole(
+    mut writer: impl Write,
+    size: usize,
+    encode: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
 ) -> io::Result<()> {
-    const BUFFER_BYTES: usize = 64 << 10;
-    let mut writer = io::BufWriter::with_capacity(BUFFER_BYTES, writer);
-    let result = encode(&mut writer).and_then(|()| writer.flush());
-    if result.is_err() {
-        // Dropping the buffered writer would send it.
-        let _ = writer.into_parts();
-    }
-    result
+    let mut message = Vec::with_capacity(size);
+    encode(&mut message)?;
+    writer.write_all(&message)?;
+    writer.flush()
 }
 
 fn encode_reply_message(mut writer: impl Write, reply: &StageReply) -> io::Result<()> {
@@ -370,7 +372,10 @@ fn read_native_mtp_draft(mut reader: impl Read) -> io::Result<(Option<StageNativ
 
 /// Serialize a validated current-generation stage message and its sidebands.
 pub fn write_stage_message(writer: impl Write, message: &StageWireMessage) -> io::Result<()> {
-    write_whole(writer, |writer| encode_stage_message(writer, message))
+    let size = message
+        .estimated_wire_bytes()
+        .min(crate::MAX_STAGE_FRAME_BYTES);
+    write_whole(writer, size, |writer| encode_stage_message(writer, message))
 }
 
 fn encode_stage_message(mut writer: impl Write, message: &StageWireMessage) -> io::Result<()> {

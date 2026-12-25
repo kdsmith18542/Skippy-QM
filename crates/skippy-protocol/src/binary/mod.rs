@@ -169,6 +169,8 @@ mod tests {
         // A message that is refused half way sends nothing.
         message.token_count += 1;
         assert_eq!(writes(&|w| write_stage_message(w, &message)), (false, 0));
+        let long = StageWireMessage::receipts(vec![1; 100_000]);
+        assert_eq!(writes(&|w| write_stage_message(w, &long)), (true, 1));
     }
 
     #[test]
