@@ -1,0 +1,28 @@
+From 1c5bbf6e4b8f4c4f8479d9c11ef789d92a28513c Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 26 Dec 2026 17:37:22 +0000
+Subject: [PATCH] ggml-vulkan: use integer-dot attention only on subgroups of 8
+ or more
+
+With a quantized KV cache, the scalar attention shader quantizes a query block
+of 32 values with clusters of 8 invocations. A cluster cannot be larger than
+the subgroup, so a device with a subgroup size of 4 gets the shader that
+dequantizes the keys instead.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e0d57d48a..970faee9a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1950,7 +1950,8 @@ static bool ggml_vk_fa_type_needs_shmem(ggml_type type) {
+ 
+ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type, ggml_type v_type) {
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+-    return device->integer_dot_product && device->integer_dot_signed && device->subgroup_clustered &&
++    // flash_attn.comp quantizes a query block with clusters of 8 invocations
++    return device->integer_dot_product && device->integer_dot_signed && device->subgroup_clustered && device->subgroup_size >= 8 &&
+            !ggml_vk_fa_type_needs_shmem(v_type) &&
+            (k_type == GGML_TYPE_Q4_0 || k_type == GGML_TYPE_Q4_1 ||
+             k_type == GGML_TYPE_Q5_0 || k_type == GGML_TYPE_Q5_1 ||
