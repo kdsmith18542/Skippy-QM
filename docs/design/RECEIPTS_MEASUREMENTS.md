@@ -378,9 +378,35 @@ llama.cpp use the integer-dot shaders.
 - A node that served one quant of Qwen3-0.6B and claimed another failed 15 of
   15 audits.
 - With cooperative matrices off, all 15 matrices over 5e-4 were
-  `attn_output`. The ties were traced on the software driver only.
-- Not measured: an AMD or Intel GPU, routed experts, long contexts, cached
-  prefixes, several lanes, and the serving cost.
+  `attn_output`.
+
+An NVIDIA RTX 3070 Ti (driver 580.65.06, subgroup size 32), with the same
+setup and cooperative matrices off for Vulkan. The nodes ran release
+`qm-v0.80.18-12`, and the auditor had the repair that computes a changed
+block sum again in f16.
+
+| Weights | Backend | Honest audits that passed | Worst column error |
+|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | CUDA | 11 of 11 | 8.8e-5 |
+| Qwen3-0.6B Q5_K_M | CUDA | 8 of 8 | 5.4e-4 |
+| Qwen3-0.6B Q8_0 | CUDA | 6 of 6 | 7.0e-4 |
+| Qwen3-4B Q4_K_M | CUDA | 6 of 6 | 4.8e-4 |
+| Qwen3-0.6B Q4_K_M | Vulkan | 10 of 10 | 8.1e-4 |
+| Qwen3-0.6B Q5_K_M | Vulkan | 8 of 8 | 9.6e-4 |
+| Qwen3-0.6B Q8_0 | Vulkan | 6 of 6 | 8.1e-4 |
+| Qwen3-4B Q4_K_M | Vulkan | 6 of 6 | 8.2e-4 |
+
+- A node that served Q4_K_M or Q5_K_M and claimed the other failed 6 of 6
+  audits on each backend.
+- One honest column, on Vulkan, was past the limit. The repair with and
+  without the f16 sum corrected it, so no audit result differed.
+- In the Q4_K_M and Q5_K_M runs, 36 columns were over 2.5e-4. Trying the
+  repair on them brought 30 under 1e-5, and 7 with a linear change of the
+  block sum.
+- Near-ties do not explain the errors of Q8_0 weights on CUDA (up to 7.0e-4)
+  or of q6_K weights on Vulkan (up to 7.1e-4).
+- Not measured: Vulkan on an AMD or Intel GPU, routed experts, long contexts,
+  cached prefixes, several lanes, and the serving cost.
 
 ### Metal, 2026-11-11
 

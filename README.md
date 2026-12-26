@@ -48,7 +48,7 @@ ways:
   name, so a web page cannot reach it through its own domain. A reverse proxy
   must set `Host` to `localhost` or an IP address.
 - `SKIPPY_EXPERIMENTAL_VULKAN_RECEIPTS=1` turns on experimental receipts for
-  Vulkan stages. They were tried on one NVIDIA card and are not qualified. llama.cpp's integer-dot kernels
+  Vulkan stages. They were tried on two NVIDIA cards and are not qualified. llama.cpp's integer-dot kernels
   also run on Vulkan devices with a subgroup size under 8.
 - ONNX serving is an optional `onnx` feature of `skippy-cli`. Releases leave it
   out, because ONNX Runtime needs AVX as soon as the program starts.
