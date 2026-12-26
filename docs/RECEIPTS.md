@@ -1350,9 +1350,9 @@ tables, and the numbers of earlier builds, are in
   per-sequence row lists. A stage that serves more than one sequence from
   a unified cache pays for this in decode.
 - A Vulkan stage does not record by default. With the experimental profiles
-  on and the values copied to the host, prefill on an RTX 4060 Ti was 31% to
-  35% slower and decode 4% to 5% slower. The cost with digests computed on
-  the device is not measured
+  on, prefill on an RTX 4060 Ti was 2% to 3% slower, and decode between 4%
+  slower and 1% faster. With the values copied to the host, prefill was 28%
+  to 35% slower
   ([the measurement](design/RECEIPTS_MEASUREMENTS.md#vulkan-integer-dot-profile)).
 - Metal does not record. On 2026-11-11, on a test build that let it
   record, decode was 1.2% slower and prefill 11.5% slower.

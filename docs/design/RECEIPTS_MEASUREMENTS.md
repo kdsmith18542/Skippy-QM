@@ -447,14 +447,34 @@ except in the last row.
 | On, `GGML_VK_DISABLE_FUSION=1` | 1,387 (-31%) | 110.3 (-8%) | 615 (-36%) | 57.6 (-8%) |
 | Off, cooperative matrices on | 2,226 (+11%) | 118.5 (-1%) | 1,472 (+54%) | 62.4 (0%) |
 
-- Both costs are over the budgets of 10% for prefill and 3% for decode.
+- With receipts on, both costs are over the budgets of 10% for prefill and 3%
+  for decode.
 - Shader fusion explains little of the prefill cost.
 - The Vulkan backend now computes the digests on the device
   (`ggml_backend_receipt_digest_buffers`, `receipt_digest.comp`).
   `GGML_VK_DISABLE_RECEIPT_DIGEST=1` brings the copy back. On VROOOM, a turn
   had the same stage roots both ways, 8 of 8 honest audits of a tiny
   random-weight model passed, and a node that served Q4_K_M and claimed Q8_0
-  failed its audit. The speed on a GPU is not measured.
+  failed its audit.
+
+The same measurement on another RTX 4060 Ti 16 GB (driver 620.85.02), with the
+digests computed on the device. "Copied" sets
+`GGML_VK_DISABLE_RECEIPT_DIGEST=1`.
+
+| Setup | Qwen3-0.6B Q4_K_M prefill | Decode | Qwen3-4B Q4_K_M prefill | Decode |
+|---|---|---|---|---|
+| Receipts off | 1,865 | 116.9 | 939 | 59.9 |
+| On, digests on the device | 1,810 (-3%) | 112.3 (-4%) | 922 (-2%) | 60.5 (+1%) |
+| On, copied | 1,334 (-28%) | 118.4 (+1%) | 607 (-35%) | 59.6 (0%) |
+
+- Prefill is within its budget on both models, and decode on the 4B model.
+- The 0.6B decode runs vary by about 10%, so its 4% is not resolved. Its median
+  prefill is 8% slower.
+- 12 of 12 honest audits passed (8 on 0.6B, 4 on 4B). A node that served
+  Qwen3-0.6B Q4_K_M and claimed Q5_K_M failed 3 of 3.
+- `skippy serve` sometimes crashed while its process exited, after the model
+  was unloaded, in a background thread of the NVIDIA driver. It happened with
+  receipts on and off, and on a build without the digests.
 
 ### Metal, 2026-11-11
 
