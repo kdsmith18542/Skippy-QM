@@ -56,9 +56,13 @@ function criteria(body) {
   return tasks;
 }
 
-module.exports = function validateAcceptance(body) {
-  const tasks = criteria(body);
-  for (const required of criteria(template)) {
+// `ownWork` is for a pull request by the repository's owner, who needs no
+// license agreement for their own work: that criterion may be left out or
+// unchecked.
+module.exports = function validateAcceptance(body, { ownWork = false } = {}) {
+  const needed = task => !(ownWork && /^I agree to license my contributions /.test(task.text));
+  const tasks = criteria(body).filter(needed);
+  for (const required of criteria(template).filter(needed)) {
     if (!tasks.some(task => task.text === required.text)) {
       throw new Error(`Acceptance criteria missing: ${required.text}`);
     }

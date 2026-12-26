@@ -55,3 +55,21 @@ test('section headings tolerate casing and closing hashes; examples cannot end t
   assert.doesNotThrow(() => validate(complete.replace('## Acceptance criteria', '## ACCEPTANCE CRITERIA ##')));
   assert.throws(() => validate(`${complete}\n\`\`\`\n## Other\n\`\`\`\n- [ ] Still required`), /incomplete: Still required/);
 });
+
+test('the owner needs no license agreement, but every other criterion', () => {
+  const ownWork = true;
+  const unchecked = complete.replace(/\[x\] I agree/, '[ ] I agree');
+  const removed = complete.split('\n').filter(line => !line.includes('I agree')).join('\n');
+  assert.notEqual(unchecked, complete);
+  assert.notEqual(removed, complete);
+  for (const body of [complete, unchecked, removed]) {
+    assert.doesNotThrow(() => validate(body, { ownWork }));
+  }
+  for (const body of [unchecked, removed]) {
+    assert.throws(() => validate(body), /I agree/);
+    assert.throws(() => validate(body, { ownWork: false }), /I agree/);
+    assert.throws(() => validate(body.replace('[x] I ran', '[ ] I ran'), { ownWork }), /incomplete: I ran/);
+    assert.throws(() => validate(`${body}\n- [ ] Regression reproduced`, { ownWork }), /incomplete: Regression/);
+  }
+  assert.throws(() => validate(template, { ownWork }), /incomplete: I ran/);
+});

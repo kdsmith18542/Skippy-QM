@@ -1,6 +1,7 @@
 name: QuiltMesh PR checklist
 # Requires a Conventional Commits title and every acceptance criterion in the
-# pull request template, the license agreement included. pr-checks.yml does this
+# pull request template. The license agreement is required from everyone but the
+# repository's owner, who needs none for their own work. pr-checks.yml does this
 # upstream, but reads main's template; this reads the template of the branch the
 # pull request targets.
 on:
@@ -33,7 +34,8 @@ jobs:
           node -e '
             const { pull_request: pr } = require(process.env.GITHUB_EVENT_PATH);
             try {
-              require("./.github/scripts/pr-acceptance.cjs")(pr.body);
+              const ownWork = pr.user.id === pr.base.repo.owner.id;
+              require("./.github/scripts/pr-acceptance.cjs")(pr.body, { ownWork });
             } catch (error) {
               console.log(`::error::${error.message}`);
               process.exit(1);
