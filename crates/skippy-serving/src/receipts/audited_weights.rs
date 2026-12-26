@@ -171,10 +171,10 @@ mod tests {
         assert_eq!(reason(&q4k_head, BackendFamily::Metal, false), None);
         assert_eq!(reason(&q4k_head, BackendFamily::Metal, true), None);
         assert_eq!(reason(&q4k_head, BackendFamily::Cpu, true), None);
-        // Q2_K is refused on ROCm (MMA block sums have no profile)
+        // Q2_K is refused on CUDA and ROCm (its block sums have no profile)
         let q2k = [tensor("blk.0.attn_q.weight", Some(0), 10)];
         assert!(reason(&q2k, BackendFamily::Rocm, false).is_some());
-        assert_eq!(reason(&q2k, BackendFamily::Cuda, false), None);
+        assert!(reason(&q2k, BackendFamily::Cuda, false).is_some());
         let q4_0_head = [
             tensor("blk.0.attn_q.weight", Some(0), Q4_0),
             tensor("output.weight", None, Q4_0),

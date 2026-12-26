@@ -78,14 +78,20 @@ impl BackendFamily {
 /// llamafile kernels), and rounds the activation to bf16 for bf16 weights.
 ///
 /// CUDA picks its kernel by batch size: MMVQ (`Q8DivHalf`) for decode,
-/// MMQ (`Q8MulHalf`) for prefill, and a dequantize-and-cuBLAS path that
-/// rounds the activation to f16.
+/// MMQ (`Q8Mul*`) for prefill, and a dequantize-and-cuBLAS path that rounds
+/// the activation to f16. MMQ stores the activation's scale as f16 for the
+/// types that also need its block sums, and as f32 for the others, such as
+/// `Q8_0` (`mmq_get_q8_1_ds_layout`).
 ///
 /// f16 and bf16 weights on CUDA have none. For f16, decode sums the
 /// products in half precision (`mmvf.cu`) and prefill runs cuBLAS with a
 /// 16-bit compute type, which no profile of the activation models: an
 /// honest node failed every audit, with 278 of 1,120 columns past
 /// [`crate::audit`]'s tolerance. bf16 was never measured on CUDA.
+///
+/// Q2_K on CUDA has none either: MMQ stores the activation's scale per 64
+/// values and its sums per 16 as f16, which no profile models. Honest nodes
+/// had columns past the tolerance.
 ///
 /// Metal picks its kernel by batch size and GPU generation: `mul_mv` /
 /// `mul_mv_ext` (`Raw`) for decode and small batches, `mul_mv_mma` (`Raw`,
@@ -119,8 +125,8 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
     };
     use Profile::{
         Bf16, CpuQ8, CpuQ8K, F16, MetalF16, MetalF16Raw, MetalMmaRaw, MetalTf32Rtz, Q8DivHalf,
-        Q8Mul64F32, Q8MulF32, Q8MulHalf, Q8MulHalfSums, Q8MulHalfSumsDp4a, Raw, Tf32Rtz,
-        VulkanQ8F16Scale, VulkanQ8Sums, VulkanQ8SumsVector,
+        Q8MulF32, Q8MulHalf, Q8MulHalfSums, Q8MulHalfSumsDp4a, Raw, Tf32Rtz, VulkanQ8F16Scale,
+        VulkanQ8Sums, VulkanQ8SumsVector,
     };
     let profiles: &'static [Profile] = match (family, weight_type) {
         (
@@ -134,15 +140,14 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
             BackendFamily::Cpu,
             GGML_Q2_K | GGML_Q3_K | GGML_Q4_K | GGML_Q5_K | GGML_Q6_K | GGML_IQ4_XS,
         ) => &[CpuQ8K],
-        (BackendFamily::Cuda, GGML_Q8_0) => &[Q8DivHalf, Q8MulHalf, F16],
         (BackendFamily::Cuda, GGML_Q4_0) => &[Q8DivHalf, Q8MulHalf, F16],
         (BackendFamily::Cuda, GGML_Q4_K | GGML_Q5_K) => {
             &[Q8DivHalf, Q8MulHalfSums, Q8MulHalfSumsDp4a, F16]
         }
-        (BackendFamily::Cuda, GGML_Q5_0 | GGML_Q3_K | GGML_Q6_K | GGML_IQ4_NL | GGML_IQ4_XS) => {
-            &[Q8DivHalf, Q8MulF32, F16]
-        }
-        (BackendFamily::Cuda, GGML_Q2_K) => &[Q8DivHalf, Q8Mul64F32, F16],
+        (
+            BackendFamily::Cuda,
+            GGML_Q8_0 | GGML_Q5_0 | GGML_Q3_K | GGML_Q6_K | GGML_IQ4_NL | GGML_IQ4_XS,
+        ) => &[Q8DivHalf, Q8MulF32, F16],
         (BackendFamily::Rocm, GGML_Q8_0) => &[Q8DivHalf, Q8MulHalf, Q8MulF32, Raw],
         (BackendFamily::Rocm, GGML_Q4_0) => &[Q8DivHalf, Q8MulHalf, Raw],
         (BackendFamily::Rocm, GGML_Q4_K | GGML_Q5_K) => {
@@ -279,22 +284,24 @@ mod tests {
             profiles_for(BackendFamily::Cpu, GGML_BF16),
             Some(&[Profile::Bf16][..])
         );
-        // the CPU quantizes K-quant activations per 256, CUDA per 32 or 64
+        // the CPU quantizes K-quant activations per 256
         assert_eq!(
             profiles_for(BackendFamily::Cpu, GGML_Q4_K),
             Some(&[Profile::CpuQ8K][..])
         );
-        assert!(
-            profiles_for(BackendFamily::Cuda, GGML_Q2_K)
-                .unwrap()
-                .contains(&Profile::Q8Mul64F32)
-        );
-        // Q2_K MMA on ROCm uses f16 block sums that no profile models
+        // Q2_K batches use f16 block sums that no profile models
+        assert_eq!(profiles_for(BackendFamily::Cuda, GGML_Q2_K), None);
         assert_eq!(profiles_for(BackendFamily::Rocm, GGML_Q2_K), None);
         // types without a reference dequantization or a known profile have none
         assert_eq!(profiles_for(BackendFamily::Cpu, 19), None);
         assert_eq!(profiles_for(BackendFamily::Cuda, GGML_Q4_1), None);
         assert_eq!(profiles_for(BackendFamily::Rocm, GGML_Q4_1), None);
+    }
+
+    #[test]
+    fn cuda_batches_keep_the_scale_of_a_q8_0_activation_in_f32() {
+        let cuda = profiles_for(BackendFamily::Cuda, GGML_Q8_0).unwrap();
+        assert!(cuda.contains(&Profile::Q8MulF32) && !cuda.contains(&Profile::Q8MulHalf));
     }
 
     #[test]

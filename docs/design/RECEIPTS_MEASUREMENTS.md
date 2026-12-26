@@ -118,6 +118,19 @@ Qwen3-4B Q4_K_M, honest node:
 | Old rule, on the current pin | 2 of 4 | 5 to 13 per audit | Up to 1.9e-3 |
 | New rule | 6 of 6 | None | 9.4e-4 on `attn_output`, which is the near-tie case. About 1e-7 on the other matrices |
 
+### CUDA Q2_K
+
+RTX 3070 Ti on 2026-12-26, two-stage Qwen3-0.6B Q2_K, release
+`qm-v0.80.18-12`, honest node. For Q2_K weights the CUDA MMQ kernels store
+the activation's scale per 64 values and its sums per 16 as f16. The profile
+kept the scale in f32 and had no sums.
+
+- The 3 audits passed, but only on the columns that an audit may miss. 5
+  q2_K columns stayed past the limit of 1e-3.
+- The median error of the prompt columns was 4.4e-4, and the largest 1.3e-3.
+- Result: Q2_K has no profile on CUDA. A stage with q2_K weights issues no
+  receipts there, as on ROCm.
+
 ### Hybrid models and quantized KV cache
 
 | Case | Hardware | Result |

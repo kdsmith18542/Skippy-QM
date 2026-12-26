@@ -1070,8 +1070,8 @@ challenge. The correction needs authentication between stages.
 | Serving budget | Decode at most 3% slower and prefill at most 10% slower than with receipts off | UX |
 
 The weight types with rounding profiles are f32, q8_0, q4_0, q5_0,
-iq4_nl, iq4_xs and the K-quants q2_K to q6_K on the CPU, CUDA and Metal,
-the same except q2_K on ROCm, f16 and bf16 on the CPU and Metal, and q4_1
+iq4_nl, iq4_xs and the K-quants q2_K to q6_K on the CPU and Metal, the
+same except q2_K on CUDA and ROCm, f16 and bf16 on the CPU and Metal, and q4_1
 and q5_1 on Metal. The backend families with profiles are the CPU, CUDA,
 ROCm and Metal. Vulkan has experimental profiles that are off by default.
 A stage on a backend without profiles issues no receipts, and a receipt that names one is not audited.
