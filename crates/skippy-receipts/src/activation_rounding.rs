@@ -57,7 +57,7 @@ pub enum Profile {
     Q8MulHalfSums,
     /// [`Self::Q8MulHalfSums`] with exact weight scales (the dp4a kernels).
     Q8MulHalfSumsDp4a,
-    /// MMQ with d stored as f32 (Q5_0, Q3_K, Q6_K, IQ4_NL, IQ4_XS).
+    /// MMQ with d stored as f32 (Q8_0, Q5_0, Q3_K, Q6_K, IQ4_NL, IQ4_XS).
     Q8MulF32,
     /// MMQ with one f32 d per 64 values (Q2_K).
     Q8Mul64F32,
