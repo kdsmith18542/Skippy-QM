@@ -1,0 +1,40 @@
+name: QuiltMesh PR checklist
+# Requires a Conventional Commits title and every acceptance criterion in the
+# pull request template, the license agreement included. pr-checks.yml does this
+# upstream, but reads main's template; this reads the template of the branch the
+# pull request targets.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: quiltmesh-pr-checklist-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  checklist:
+    name: PR title and license agreement
+    if: github.repository_owner == 'kdsmith18542'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # The base commit's scripts and template, not the pull request's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Check the title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 scripts/check-conventional-commit.py --message "$PR_TITLE"
+      - name: Check the acceptance criteria
+        if: ${{ !cancelled() }}
+        run: |
+          node -e '
+            const { pull_request: pr } = require(process.env.GITHUB_EVENT_PATH);
+            try {
+              require("./.github/scripts/pr-acceptance.cjs")(pr.body);
+            } catch (error) {
+              console.log(`::error::${error.message}`);
+              process.exit(1);
+            }'
