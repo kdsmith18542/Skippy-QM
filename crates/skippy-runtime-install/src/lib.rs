@@ -27,7 +27,7 @@ pub use skippy_native_runtime::{
 
 pub use cache::{
     current_skippy_abi_version, default_native_runtime_cache, host_runtime_profile,
-    native_runtime_cache, native_runtime_versions_match,
+    host_runtime_profile_for, native_runtime_cache, native_runtime_versions_match,
 };
 pub use legacy_import::{
     LegacyRuntimeImportEntry, LegacyRuntimeImportReport, import_legacy_runtime_cache,

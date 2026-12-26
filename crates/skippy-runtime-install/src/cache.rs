@@ -2,7 +2,7 @@
 
 use crate::types::NATIVE_RUNTIME_CACHE_DIR_ENV;
 use anyhow::{Context, Result};
-use skippy_native_runtime::{HostRuntimeProfile, NativeRuntimeCache};
+use skippy_native_runtime::{HostRuntimeProfile, NativeRuntimeCache, RuntimeSelection};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 pub fn current_skippy_abi_version() -> String {
@@ -55,4 +55,15 @@ pub fn native_runtime_cache(cache_dir: Option<&Path>) -> Result<NativeRuntimeCac
 
 pub fn host_runtime_profile() -> HostRuntimeProfile {
     skippy_hardware_profile::host_runtime_profile()
+}
+
+/// The host as far as `selection` needs it: a selected backend other than
+/// Vulkan leaves the Vulkan drivers alone.
+pub fn host_runtime_profile_for(selection: &RuntimeSelection) -> HostRuntimeProfile {
+    match selection {
+        RuntimeSelection::Backend { kind, .. } => {
+            skippy_hardware_profile::host_runtime_profile_for(kind)
+        }
+        RuntimeSelection::Recommended | RuntimeSelection::Id(_) => host_runtime_profile(),
+    }
 }
