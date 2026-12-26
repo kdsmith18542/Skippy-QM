@@ -35,7 +35,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   automation:
-    name: Automation checks
+    name: CI script and workflow tests
     if: github.repository_owner == 'kdsmith18542'
     runs-on: ubuntu-24.04
     timeout-minutes: 15

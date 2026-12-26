@@ -25,7 +25,7 @@ jobs:
     # or documentation-only PR still squash-merges its title onto main, and
     # `edited` re-runs it when the title changes, so a stale verdict never
     # survives the title that produced it. The controller itself is unfiltered.
-    if: github.repository == 'Mesh-LLM/skippy' && github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request_target'
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
