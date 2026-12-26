@@ -1,0 +1,50 @@
+name: QuiltMesh Vulkan on lavapipe
+# Runs the Vulkan backend on a GitHub runner with no GPU.
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'llama_cpp/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'scripts/build-llama.sh'
+      - 'scripts/prepare-llama.sh'
+      - 'scripts/package-native-runtime.sh'
+      - 'scripts/test-vulkan-lavapipe.sh'
+      - '.github/workflows/quiltmesh-vulkan-lavapipe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: quiltmesh-vulkan-lavapipe-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  lavapipe:
+    name: Vulkan on lavapipe
+    if: github.repository_owner == 'kdsmith18542'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build tools and lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake curl glslc libclang-dev libssl-dev libvulkan-dev libzstd-dev \
+            mesa-vulkan-drivers ninja-build patchelf pkg-config spirv-headers
+      - name: Test
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@localhost
+          rustup show
+          scripts/test-vulkan-lavapipe.sh
+      - name: Keep the server logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vulkan-lavapipe-logs
+          path: target/vulkan-lavapipe/*.log
+          if-no-files-found: ignore
