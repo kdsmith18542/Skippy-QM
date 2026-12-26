@@ -20,6 +20,10 @@ pub(crate) enum WeightRounding {
     /// `f16` (used by `kernel_mul_mm`, `kernel_mul_mm_tensor`, and the MoE
     /// `mul_mm_id` kernels).
     MetalF16,
+    /// Vulkan's `mul_mmq.comp` for `Q6_K`: the scale of every 16 values
+    /// (the block's scale times theirs) rounded to `f16`. [`Self::Exact`]
+    /// for every other type.
+    F16Scale,
 }
 
 /// How a kernel that applies a weight's minimum to a block sum of the
@@ -92,6 +96,9 @@ pub enum Profile {
     /// [`Self::VulkanQ8Sums`] with exact weight scales
     /// (`mul_mat_vecq.comp`, for decode).
     VulkanQ8SumsVector,
+    /// Vulkan `mul_mmq.comp` for Q6_K: [`Self::CpuQ8`] activation with
+    /// [`WeightRounding::F16Scale`] weights.
+    VulkanQ8F16Scale,
 }
 
 impl Profile {
@@ -115,6 +122,7 @@ impl Profile {
             Self::CpuQ8K => "cpu_q8_K",
             Self::VulkanQ8Sums => "vulkan_q8_1_sums",
             Self::VulkanQ8SumsVector => "vulkan_q8_1_sums_vector",
+            Self::VulkanQ8F16Scale => "vulkan_q8_1_f16_scale",
         }
     }
 
@@ -136,6 +144,7 @@ impl Profile {
         match self {
             Self::MetalMmaRaw => WeightRounding::MetalF32,
             Self::MetalF16 | Self::MetalF16Raw | Self::MetalTf32Rtz => WeightRounding::MetalF16,
+            Self::VulkanQ8F16Scale => WeightRounding::F16Scale,
             _ => WeightRounding::Exact,
         }
     }
@@ -159,7 +168,9 @@ impl Profile {
             // the ones without
             Self::Q8MulHalfSums | Self::Q8MulHalfSumsDp4a => Self::Q8MulHalf.apply(x),
             // the shader rounds the activation as the CPU does
-            Self::VulkanQ8Sums | Self::VulkanQ8SumsVector => Self::CpuQ8.apply(x),
+            Self::VulkanQ8Sums | Self::VulkanQ8SumsVector | Self::VulkanQ8F16Scale => {
+                Self::CpuQ8.apply(x)
+            }
             Self::Q8MulF32 => quantize_mul_blocks(x, 32),
             Self::Q8Mul64F32 => quantize_mul_blocks(x, 64),
             Self::CpuQ8K => quantize_q8_k(x),

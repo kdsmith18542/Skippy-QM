@@ -107,7 +107,8 @@ pub(crate) fn dequantize_row(ggml_type: u32, raw: &[u8], n: usize) -> Result<Vec
 /// precision for the upper nibbles); [`WeightRounding::MetalF16`] rounds
 /// every decoded value to `f16`, as `kernel_mul_mm` and
 /// `kernel_mul_mm_tensor` do when staging weights into threadgroup `half`
-/// tiles.
+/// tiles; [`WeightRounding::F16Scale`] rounds the scales of `Q6_K` to `f16`,
+/// as `mul_mmq.comp` does.
 pub(crate) fn dequantize_row_with(
     ggml_type: u32,
     raw: &[u8],
@@ -115,7 +116,11 @@ pub(crate) fn dequantize_row_with(
     rounding: WeightRounding,
 ) -> Result<Vec<f64>> {
     check_row(ggml_type, raw, n)?;
-    let metal_d_hi = !matches!(rounding, WeightRounding::Exact);
+    let metal_d_hi = matches!(
+        rounding,
+        WeightRounding::MetalF32 | WeightRounding::MetalF16
+    );
+    let f16_scale = matches!(rounding, WeightRounding::F16Scale);
     let mut out = Vec::with_capacity(n);
     match ggml_type {
         GGML_F32 => out.extend(
@@ -181,7 +186,7 @@ pub(crate) fn dequantize_row_with(
             .as_chunks::<210>()
             .0
             .iter()
-            .for_each(|b| q6_k(b, &mut out)),
+            .for_each(|b| q6_k(b, f16_scale, &mut out)),
         GGML_IQ4_NL => {
             for block in raw.as_chunks::<18>().0 {
                 let d = half(block);
@@ -405,8 +410,9 @@ fn k_min_values(block: MinBlock, out: &mut Vec<f64>) {
 }
 
 /// `ql[128]`, `qh[64]`, `scales[16]` (i8), `d`: 6-bit values less 32 with
-/// an 8-bit scale per 16.
-fn q6_k(b: &[u8; 210], out: &mut Vec<f64>) {
+/// an 8-bit scale per 16, whose product with `d` is rounded to f16 when
+/// `f16_scale` is set.
+fn q6_k(b: &[u8; 210], f16_scale: bool, out: &mut Vec<f64>) {
     let d = half(&b[208..]);
     for n in 0..2 {
         let ql = &b[n * 64..n * 64 + 64];
@@ -418,7 +424,13 @@ fn q6_k(b: &[u8; 210], out: &mut Vec<f64>) {
             let value = |low: u8, shift: u32| {
                 f64::from(i32::from(low | (((qh[l] >> shift) & 3) << 4)) - 32)
             };
-            let scale = |k: usize| d * f64::from(sc[is + k] as i8);
+            let scale = |k: usize| {
+                let scale = d * f64::from(sc[is + k] as i8);
+                match f16_scale {
+                    true => f64::from(f16::from_f64(scale).to_f32()),
+                    false => scale,
+                }
+            };
             y[l] = scale(0) * value(ql[l] & 0xF, 0);
             y[l + 32] = scale(2) * value(ql[l + 32] & 0xF, 2);
             y[l + 64] = scale(4) * value(ql[l] >> 4, 4);
@@ -507,6 +519,22 @@ mod tests {
         assert_eq!(row[16], 0.25 * -3.0);
         assert_eq!(row[32], 0.25 * -2.0);
         assert_eq!(row[128], 0.25 * 4.0);
+    }
+
+    #[test]
+    fn q6_k_rounds_the_scale_of_every_16_values_to_f16() {
+        let d = f16::from_f32(0.1);
+        let mut block = vec![0u8; 210];
+        block[192..208].fill(77);
+        block[208..].copy_from_slice(&d.to_le_bytes());
+        let scale = f64::from(d.to_f32()) * 77.0;
+        let rounded = f64::from(f16::from_f64(scale).to_f32());
+        assert_ne!(scale, rounded);
+        // every value is 0 - 32
+        let exact = dequantize_row(GGML_Q6_K, &block, 256).unwrap();
+        assert!(exact.iter().all(|&v| v == -32.0 * scale));
+        let row = dequantize_row_with(GGML_Q6_K, &block, 256, WeightRounding::F16Scale).unwrap();
+        assert!(row.iter().all(|&v| v == -32.0 * rounded));
     }
 
     #[test]

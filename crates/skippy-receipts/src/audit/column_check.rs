@@ -28,6 +28,8 @@ pub(super) struct CheckedRows<'a> {
     pub(super) metal_f32: Vec<(usize, &'a [f64])>,
     /// The same rows decoded with [`WeightRounding::MetalF16`], when needed.
     pub(super) metal_f16: Vec<(usize, &'a [f64])>,
+    /// The same rows decoded with [`WeightRounding::F16Scale`], when needed.
+    pub(super) f16_scale: Vec<(usize, &'a [f64])>,
 }
 
 impl CheckedRows<'_> {
@@ -36,6 +38,7 @@ impl CheckedRows<'_> {
             WeightRounding::Exact => &self.rows,
             WeightRounding::MetalF32 => &self.metal_f32,
             WeightRounding::MetalF16 => &self.metal_f16,
+            WeightRounding::F16Scale => &self.f16_scale,
         }
     }
 
@@ -140,6 +143,7 @@ mod tests {
             blocks: Vec::new(),
             metal_f32: Vec::new(),
             metal_f16: Vec::new(),
+            f16_scale: Vec::new(),
         };
         assert!(reference_error(&rows.references(p, &x, &xq), &y, 0.0) > TOLERANCE);
         let check = rows.check(p, &x, &y);
@@ -176,6 +180,7 @@ mod tests {
             blocks: blocks.iter().map(std::slice::from_ref).collect(),
             metal_f32: Vec::new(),
             metal_f16: Vec::new(),
+            f16_scale: Vec::new(),
         };
         for p in [
             Profile::Q8MulHalfSums,
@@ -204,5 +209,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_vulkan_q6_k_column_is_checked_with_the_f16_scales() {
+        use crate::activation_rounding::Profile::VulkanQ8F16Scale;
+        use crate::dequant::dequantize_row_with;
+        use crate::ggml_types::GGML_Q6_K;
+
+        let raw: Vec<Vec<u8>> = (0..8)
+            .map(|r: usize| {
+                let mut block: Vec<u8> = (0..210).map(|i| (i * 37 + r * 101 + 5) as u8).collect();
+                block[208..].copy_from_slice(&half::f16::from_f32(0.0123).to_le_bytes());
+                block
+            })
+            .collect();
+        let decode = |rounding| -> Vec<Vec<f64>> {
+            raw.iter()
+                .map(|b| dequantize_row_with(GGML_Q6_K, b, 256, rounding).unwrap())
+                .collect()
+        };
+        let (exact, scaled) = (
+            decode(WeightRounding::Exact),
+            decode(WeightRounding::F16Scale),
+        );
+        let rows = CheckedRows {
+            rows: exact.iter().map(Vec::as_slice).enumerate().collect(),
+            blocks: Vec::new(),
+            metal_f32: Vec::new(),
+            metal_f16: Vec::new(),
+            f16_scale: scaled.iter().map(Vec::as_slice).enumerate().collect(),
+        };
+        let x: Vec<f32> = (0..256).map(|i| (i as f32 * 0.37).sin()).collect();
+        let xq = VulkanQ8F16Scale.apply(&x);
+        let y: Vec<f32> = scaled
+            .iter()
+            .map(|w| w.iter().zip(&xq).map(|(a, b)| a * b).sum::<f64>() as f32)
+            .collect();
+        assert!(rows.check(VulkanQ8F16Scale, &x, &y).error < 1e-6);
+        assert!(rows.check(Profile::CpuQ8, &x, &y).error > 1e-5);
     }
 }

@@ -334,6 +334,9 @@ Q5_K weights the shaders then apply the minimum to a sum per 32 values, which
 `quantize_q8_1.comp` stores as f16. `cpu_q8_0` has no such sum. The matrix
 shader (`mul_mmq.comp`, prefill) also rounds the weight scales to f16, and the
 vector shader (`mul_mat_vecq.comp`, decode) does not, so each has a profile.
+For Q6_K weights the matrix shader rounds the scale of every 16 weights to f16,
+which `vulkan_q8_1_f16_scale` models. The audits below ran without that
+profile.
 
 | Node | Claimed | Profiles | Audits that passed | Failing Q4_K and Q5_K columns | Worst column error |
 |---|---|---|---|---|---|
@@ -353,7 +356,7 @@ vector shader (`mul_mat_vecq.comp`, decode) does not, so each has a profile.
   Q4_K_M, Q5_K_M and Q8_0 weights. Of 4,129 columns with q4_K, q5_K and q8_0
   weights, it repaired 50, and all but one were then under 1e-6. The other
   stayed at 9.9e-4 and was not traced. The 377 columns with q6_K weights
-  reached up to 2.8e-4, which near-ties do not explain.
+  reached up to 2.8e-4.
 - 3 of those 42 audits failed, each on the check of the reply text, which
   ended inside a character. All 8 audits of a node that served Q4_K_M or
   Q5_K_M and claimed the other failed on the weights.
@@ -403,10 +406,20 @@ block sum again in f16.
 - In the Q4_K_M and Q5_K_M runs, 36 columns were over 2.5e-4. Trying the
   repair on them brought 30 under 1e-5, and 7 with a linear change of the
   block sum.
-- Near-ties do not explain the errors of Q8_0 weights on CUDA (up to 7.0e-4)
-  or of q6_K weights on Vulkan (up to 7.1e-4).
-- Not measured: Vulkan on an AMD or Intel GPU, routed experts, long contexts,
-  cached prefixes, several lanes, and the serving cost.
+- Q8_0 prompt columns on CUDA had a steady error of 1e-4 to 2e-4, because
+  the profile rounds an activation scale to f16 that the kernel keeps in f32.
+- q6_K prompt columns on Vulkan had one of the same size, from the f16 weight
+  scales. Checked again with `vulkan_q8_1_f16_scale`, the median error of 34
+  opened columns of Qwen3-0.6B Q4_K_M went from 1.2e-4 to 9.7e-8. The worst,
+  9.3e-5, was the only one over 1e-5.
+- Vulkan with turns of about 1,600 tokens (Qwen3-0.6B Q4_K_M, context 4,096):
+  3 of 3 honest audits passed.
+- Recording receipts made Vulkan generate 20% slower: 89 tokens per second
+  against 111, the means of 4 runs each (Qwen3-0.6B Q4_K_M, both stages on
+  one card, an 869-token prompt). The serving budget is 3%. The effect on
+  prompt processing was not measured.
+- Not measured: Vulkan on an AMD or Intel GPU, routed experts, contexts over
+  4,096, cached prefixes, and several lanes.
 
 ### Metal, 2026-11-11
 

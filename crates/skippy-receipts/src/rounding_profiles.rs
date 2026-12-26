@@ -108,7 +108,8 @@ impl BackendFamily {
 /// `MetalF16` models), or integer dot products on activations that
 /// `quantize_q8_1.comp` rounds (`CpuQ8`). For the weights with a minimum,
 /// the integer-dot shaders are `mul_mmq.comp` for prefill (`VulkanQ8Sums`)
-/// and `mul_mat_vecq.comp` for decode (`VulkanQ8SumsVector`). Only the types
+/// and `mul_mat_vecq.comp` for decode (`VulkanQ8SumsVector`). `mul_mmq.comp`
+/// also rounds the scales of Q6_K weights (`VulkanQ8F16Scale`). Only the types
 /// of Q8_0, Q4_K_M and Q5_K_M files have an entry, because no other type was
 /// measured.
 pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static [Profile]> {
@@ -119,7 +120,7 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
     use Profile::{
         Bf16, CpuQ8, CpuQ8K, F16, MetalF16, MetalF16Raw, MetalMmaRaw, MetalTf32Rtz, Q8DivHalf,
         Q8Mul64F32, Q8MulF32, Q8MulHalf, Q8MulHalfSums, Q8MulHalfSumsDp4a, Raw, Tf32Rtz,
-        VulkanQ8Sums, VulkanQ8SumsVector,
+        VulkanQ8F16Scale, VulkanQ8Sums, VulkanQ8SumsVector,
     };
     let profiles: &'static [Profile] = match (family, weight_type) {
         (
@@ -160,7 +161,8 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
         (BackendFamily::Metal, GGML_Q4_0 | GGML_Q4_1) => {
             &[Raw, MetalMmaRaw, MetalTf32Rtz, MetalF16, MetalF16Raw]
         }
-        (BackendFamily::Vulkan, GGML_Q8_0 | GGML_Q6_K) => &[Raw, MetalF16, CpuQ8],
+        (BackendFamily::Vulkan, GGML_Q8_0) => &[Raw, MetalF16, CpuQ8],
+        (BackendFamily::Vulkan, GGML_Q6_K) => &[Raw, MetalF16, CpuQ8, VulkanQ8F16Scale],
         (BackendFamily::Vulkan, GGML_Q4_K | GGML_Q5_K) => {
             &[Raw, MetalF16, CpuQ8, VulkanQ8Sums, VulkanQ8SumsVector]
         }
@@ -360,6 +362,10 @@ mod tests {
             let profiles = profiles_for(BackendFamily::Vulkan, t).unwrap();
             assert!(profiles.contains(&Profile::CpuQ8));
             assert!(!profiles.contains(&Profile::VulkanQ8Sums));
+            assert_eq!(
+                profiles.contains(&Profile::VulkanQ8F16Scale),
+                t == GGML_Q6_K
+            );
             assert_eq!(
                 head_profiles_for(BackendFamily::Vulkan, t),
                 Some(&[Profile::Raw, Profile::F16, Profile::CpuQ8][..])
