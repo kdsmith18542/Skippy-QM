@@ -677,7 +677,9 @@ activation by 8 f32 ulps. It lists the values that then change their
 rounding, or the scale of their block. It rounds at most two of them the
 other way. It
 keeps the result only when the error of the column decreases to a quarter
-of the tolerance on every checked row. This gives the node no freedom. A
+of the tolerance on every checked row. For the profiles with block sums, it
+computes the stored sum of each changed block again in f16, as the kernel
+does. This gives the node no freedom. A
 flip changes the reference by a fixed quantity that the node cannot know
 before the client draws the rows. The values that can flip are in the
 opened activation, which the glue check binds to the computation of the
@@ -1297,7 +1299,7 @@ This is the single list for all receipts documents.
    runtime on one does not advertise the `receipts` flag. An experimental
    profile for the integer-dot kernels on K-quants is off by default
    ([the measurement](RECEIPTS_MEASUREMENTS.md#vulkan-integer-dot-profile)).
-   Vulkan needs that profile measured on GPUs, and more margin for Q8_0 on
+   Vulkan needs that profile measured on AMD and Intel GPUs, and more margin for Q8_0 on
    integrated GPUs, before it can come back. DSA models have no
    opening design. Draft-model speculation is not tested.
 8. **Turns without a receipt.** A stage with a quantized KV cache (q8_0

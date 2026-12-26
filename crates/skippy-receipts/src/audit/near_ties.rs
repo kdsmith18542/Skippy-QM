@@ -35,8 +35,9 @@ pub(crate) struct Repair {
 
 /// Repairs a column whose checked rows have the reference outputs
 /// `references`, against the opened output `y`, with the scale floor of
-/// [`super::reference_error`]. `effect(k, flip)` is the
-/// change `flip` makes to the reference of the `k`-th checked row. Returns
+/// [`super::reference_error`]. `effect(k, taken)` is the change the flips
+/// `taken` make together to the reference of the `k`-th checked row, which
+/// need not be the sum of the changes each makes alone. Returns
 /// `None` when no repair of at most two flips reaches
 /// [`REPAIRED_TOLERANCE`].
 pub fn repair(
@@ -44,27 +45,18 @@ pub fn repair(
     y: &[f32],
     floor: f64,
     flips: &[Flip],
-    effect: impl Fn(usize, &Flip) -> f64,
+    effect: impl Fn(usize, &[&Flip]) -> f64,
 ) -> Option<Repair> {
-    let effects: Vec<Vec<f64>> = flips
-        .iter()
-        .map(|flip| (0..references.len()).map(|k| effect(k, flip)).collect())
-        .collect();
-    let error = |taken: &[usize]| {
+    let error = |taken: &[&Flip]| {
         let moved: Vec<(usize, f64)> = references
             .iter()
             .enumerate()
-            .map(|(k, &(row, reference))| {
-                (
-                    row,
-                    reference + taken.iter().map(|&f| effects[f][k]).sum::<f64>(),
-                )
-            })
+            .map(|(k, &(row, reference))| (row, reference + effect(k, taken)))
             .collect();
         reference_error(&moved, y, floor)
     };
     let mut best: Option<Repair> = None;
-    let mut consider = |taken: &[usize]| {
+    let mut consider = |taken: &[&Flip]| {
         let e = error(taken);
         if best.is_none_or(|b| e < b.error) {
             best = Some(Repair {
@@ -73,10 +65,10 @@ pub fn repair(
             });
         }
     };
-    for a in 0..flips.len() {
+    for (i, a) in flips.iter().enumerate() {
         consider(&[a]);
         if flips.len() <= PAIRED_FLIPS {
-            for b in a + 1..flips.len() {
+            for b in &flips[i + 1..] {
                 consider(&[a, b]);
             }
         }
@@ -109,6 +101,14 @@ mod tests {
         (w, x, y)
     }
 
+    /// The change of each reference when every weight meets its value alone.
+    fn effect(w: &[Vec<f64>]) -> impl Fn(usize, &[&Flip]) -> f64 + '_ {
+        |k, taken| {
+            let changes = taken.iter().flat_map(|f| &f.changes);
+            changes.map(|&(i, d)| w[k][i] * d).sum()
+        }
+    }
+
     fn dot(a: &[f64], b: &[f64]) -> f64 {
         a.iter().zip(b).map(|(a, b)| a * b).sum()
     }
@@ -126,10 +126,8 @@ mod tests {
         let refs = references(&w, &x);
         assert!(reference_error(&refs, &y, 0.0) > TOLERANCE);
         let flips = [flip(1, 0.5), flip(3, 0.5), flip(5, -0.5)];
-        let repair = repair(&refs, &y, 0.0, &flips, |k, f| {
-            f.changes.iter().map(|&(i, d)| w[k][i] * d).sum()
-        })
-        .expect("the tie at value 3 explains the column");
+        let repair = repair(&refs, &y, 0.0, &flips, effect(&w))
+            .expect("the tie at value 3 explains the column");
         assert_eq!(repair.flips, 1);
         assert!(repair.error < 1e-6, "{repair:?}");
     }
@@ -144,8 +142,7 @@ mod tests {
         let refs = references(&w, &x);
         assert!(reference_error(&refs, &y, 0.0) > TOLERANCE);
         let flips: Vec<Flip> = (0..8).map(|i| flip(i, 0.5)).collect();
-        let effect = |k: usize, f: &Flip| f.changes.iter().map(|&(i, d)| w[k][i] * d).sum();
-        assert_eq!(repair(&refs, &y, 0.0, &flips, effect), None);
+        assert_eq!(repair(&refs, &y, 0.0, &flips, effect(&w)), None);
     }
 
     #[test]
@@ -157,8 +154,7 @@ mod tests {
         let y: Vec<f32> = w.iter().map(|row| dot(row, &moved) as f32).collect();
         let refs = references(&w, &x);
         let flips = [flip(2, 0.25), flip(4, 0.25), flip(6, -0.25)];
-        let effect = |k: usize, f: &Flip| f.changes.iter().map(|&(i, d)| w[k][i] * d).sum();
-        let repair = repair(&refs, &y, 0.0, &flips, effect).expect("two ties explain it");
+        let repair = repair(&refs, &y, 0.0, &flips, effect(&w)).expect("two ties explain it");
         assert_eq!(repair.flips, 2);
     }
 

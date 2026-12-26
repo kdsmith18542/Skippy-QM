@@ -11,8 +11,8 @@ use crate::activation_rounding::Profile;
 ///
 /// Vulkan counts only with [`EXPERIMENTAL_VULKAN_ENV`] set, on the node and
 /// on the auditor. Its profiles model the integer-dot shaders and were
-/// measured on a software driver alone (RECEIPTS_MEASUREMENTS.md, "Vulkan
-/// integer-dot profile"). Without them, an honest node with Q4_K_M weights
+/// measured on a software driver and one NVIDIA card (RECEIPTS_MEASUREMENTS.md,
+/// "Vulkan integer-dot profile"). Without them, an honest node with Q4_K_M weights
 /// on an integrated GPU passed 2 of 16 audits, and Q8_0 weights there passed
 /// with 1% of margin ("Vulkan on the final build"). A stage on a backend
 /// without a family issues no receipts, and a receipt that names one is not

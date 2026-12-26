@@ -57,12 +57,19 @@ impl CheckedRows<'_> {
         }
     }
 
-    /// The weight that value `i` of the rounded activation meets in the
-    /// `k`-th checked row.
-    fn weight(&self, p: Profile, k: usize, i: usize) -> f64 {
+    /// What `flips` together add to the reference of the `k`-th checked row
+    /// for the activation `x`.
+    fn effect(&self, p: Profile, x: &[f32], k: usize, flips: &[&Flip]) -> f64 {
+        let changes = flips.iter().flat_map(|flip| flip.changes.iter().copied());
         match p.block_sums() {
-            Some(sums) => block_sums::activation_weight(self.blocks[k], i, sums),
-            None => self.rows_for(p)[k].1[i],
+            Some(sums) => {
+                let changes: Vec<_> = changes.collect();
+                block_sums::reference_change(self.blocks[k], x, &changes, sums)
+            }
+            None => {
+                let weights = self.rows_for(p)[k].1;
+                changes.map(|(i, change)| weights[i] * change).sum()
+            }
         }
     }
 
@@ -82,12 +89,7 @@ impl CheckedRows<'_> {
             return unrepaired;
         }
         let flips = rounding_flips::flips(p, x, &xq);
-        let effect = |k: usize, flip: &Flip| {
-            flip.changes
-                .iter()
-                .map(|&(i, change)| self.weight(p, k, i) * change)
-                .sum()
-        };
+        let effect = |k: usize, taken: &[&Flip]| self.effect(p, x, k, taken);
         near_ties::repair(&references, y, floor, &flips, effect).map_or(unrepaired, |repair| {
             ColumnCheck {
                 error: repair.error,
@@ -149,5 +151,58 @@ mod tests {
         let check = rows.check(p, &x, &other);
         assert_eq!(check.flips, 0);
         assert!(check.error > TOLERANCE);
+    }
+
+    #[test]
+    fn a_near_tie_is_repaired_through_the_stored_block_sum() {
+        // d = 0.01: 0.255 lies on the boundary between steps 25 and 26, and
+        // the block sums lie near 32, where f16 steps are 0.03125
+        let blocks: Vec<MinBlock> = (0..8)
+            .map(|r: i32| MinBlock {
+                scale: 0.02,
+                min: 0.3 + 0.01 * f64::from(r),
+                quants: std::array::from_fn(|i| ((r * 7 + i as i32 * 5) % 32) as _),
+            })
+            .collect();
+        let dequantized: Vec<Vec<f64>> = blocks
+            .iter()
+            .map(|b| {
+                let weight = |&q| b.scale * f64::from(q) - b.min;
+                b.quants.iter().map(weight).collect()
+            })
+            .collect();
+        let rows = CheckedRows {
+            rows: dequantized.iter().map(Vec::as_slice).enumerate().collect(),
+            blocks: blocks.iter().map(std::slice::from_ref).collect(),
+            metal_f32: Vec::new(),
+            metal_f16: Vec::new(),
+        };
+        for p in [
+            Profile::Q8MulHalfSums,
+            Profile::Q8MulHalfSumsDp4a,
+            Profile::VulkanQ8Sums,
+            Profile::VulkanQ8SumsVector,
+        ] {
+            for others in 90..=110 {
+                let mut x = vec![others as f32 / 100.0; 32];
+                x[0] = 1.27;
+                x[5] = 0.255;
+                // the node rounds the tie the other way
+                let mut node = x.clone();
+                let steps = |x: &[f32]| (p.apply(x)[5] / 0.01).round();
+                node[5] = if steps(&x) == 25.0 { 0.2551 } else { 0.2549 };
+                assert_ne!(steps(&x), steps(&node));
+                let y: Vec<f32> = rows
+                    .references(p, &node, &p.apply(&node))
+                    .iter()
+                    .map(|&(_, v)| v as f32)
+                    .collect();
+                let check = rows.check(p, &x, &y);
+                assert!(
+                    check.error <= near_ties::REPAIRED_TOLERANCE,
+                    "{p:?} {others}: {check:?}"
+                );
+            }
+        }
     }
 }

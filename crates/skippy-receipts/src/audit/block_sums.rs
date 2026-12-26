@@ -22,6 +22,8 @@
 //! last bit of `d`, which moves some quants and sums. The matrix shader rounds
 //! `A` and `M` to f16; the vector shader keeps them exact.
 
+use std::collections::BTreeMap;
+
 use half::f16;
 
 use crate::activation_rounding::BlockSums;
@@ -49,9 +51,21 @@ pub(super) fn reference(blocks: &[MinBlock], x: &[f32], xq: &[f64], sums: BlockS
 /// The sum of one block of the activation as the kernel stores it: the block's scale times the sum of its quants, computed in f32 and
 /// kept as f16.
 fn stored_sum(x: &[f32], sums: BlockSums) -> f64 {
+    let (d, quants) = block_quants(x, sums);
+    kept_sum(d, quants)
+}
+
+/// A block's sum as the kernel keeps it: computed in f32, stored as f16.
+fn kept_sum(d: f32, quants: i64) -> f64 {
+    f16::from_f32(d * quants as f32).to_f64()
+}
+
+/// The f32 scale of one block of the activation and the sum of its quants.
+/// Both are 0 for a block that has no scale.
+fn block_quants(x: &[f32], sums: BlockSums) -> (f32, i64) {
     let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     if amax == 0.0 {
-        return 0.0;
+        return (0.0, 0);
     }
     let (d, d_inv) = match sums {
         BlockSums::Mma | BlockSums::Dp4a => {
@@ -64,22 +78,52 @@ fn stored_sum(x: &[f32], sums: BlockSums) -> f64 {
         }
     };
     if !d_inv.is_finite() || d == 0.0 {
-        return 0.0;
+        return (0.0, 0);
     }
-    let quants: i64 = x
+    let quants = x
         .iter()
         .map(|&v| i64::from((v * d_inv).round() as i32))
         .sum();
-    f16::from_f32(d * quants as f32).to_f64()
+    (d, quants)
 }
 
-/// The weight that value `i` of the quantized activation meets: its
-/// block's scale times its quant, less the block's minimum, because the
-/// stored sum moves with each quant of the activation too.
-pub(super) fn activation_weight(blocks: &[MinBlock], i: usize, sums: BlockSums) -> f64 {
-    let block = &blocks[i / 32];
-    kernel_scale(block.scale, sums) * f64::from(block.quants[i % 32])
-        - kernel_scale(block.min, sums)
+/// What `changes` to the quantized activation, as (index, change), add to
+/// [`reference`]. The products move with each value, but a block's stored sum
+/// moves in f16 steps, which can be none of the change or several times it.
+/// So the sum is computed again from the changed quants of the block.
+pub(super) fn reference_change(
+    blocks: &[MinBlock],
+    x: &[f32],
+    changes: &[(usize, f64)],
+    sums: BlockSums,
+) -> f64 {
+    let mut per_block: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
+    for &(i, change) in changes {
+        per_block.entry(i / 32).or_default().push((i % 32, change));
+    }
+    per_block
+        .into_iter()
+        .map(|(b, changes)| {
+            let block = &blocks[b];
+            let dot: f64 = changes
+                .iter()
+                .map(|&(i, change)| f64::from(block.quants[i]) * change)
+                .sum();
+            let (d, quants) = block_quants(&x[b * 32..x.len().min((b + 1) * 32)], sums);
+            // the products use the block's scale as f16
+            let step = f16::from_f32(d).to_f64();
+            let moved: i64 = match step == 0.0 {
+                true => 0,
+                false => changes
+                    .iter()
+                    .map(|&(_, change)| (change / step).round() as i64)
+                    .sum(),
+            };
+            kernel_scale(block.scale, sums) * dot
+                - kernel_scale(block.min, sums)
+                    * (kept_sum(d, quants + moved) - kept_sum(d, quants))
+        })
+        .sum()
 }
 
 /// A weight scale or minimum as the kernel holds it.
@@ -126,17 +170,42 @@ mod tests {
     }
 
     #[test]
-    fn a_quant_of_the_activation_meets_the_scale_and_the_minimum() {
-        let block = MinBlock {
+    fn a_change_of_the_activation_moves_the_stored_sum_in_f16_steps() {
+        let block = |min| MinBlock {
             scale: 0.5,
-            min: 0.25,
+            min,
             quants: [2; 32],
         };
-        let blocks = std::slice::from_ref(&block);
-        assert_eq!(
-            activation_weight(blocks, 3, BlockSums::Mma),
-            0.5 * 2.0 - 0.25
-        );
+        // two blocks with a scale of 0.01 and sums near 32, where f16 steps
+        // are 0.03125
+        let mut x = [1.0f32; 64];
+        x[0] = 1.27;
+        x[32] = 1.27;
+        let blocks = [block(0.25), block(0.125)];
+        for sums in [
+            BlockSums::Mma,
+            BlockSums::Dp4a,
+            BlockSums::VulkanMatrix,
+            BlockSums::VulkanVector,
+        ] {
+            let (d, quants) = block_quants(&x[..32], sums);
+            let step = f16::from_f32(d).to_f64();
+            for down in 1..=8 {
+                // `down` values of the first block and one of the second
+                // each round one step lower
+                let mut changes: Vec<(usize, f64)> = (1..=down).map(|i| (i, -step)).collect();
+                changes.push((40, -step));
+                let sum = |by: i64| f64::from(f16::from_f32(d * (quants - by) as f32).to_f32());
+                let expected = -0.5 * 2.0 * step * (down as f64 + 1.0)
+                    - 0.25 * (sum(down as i64) - sum(0))
+                    - 0.125 * (sum(1) - sum(0));
+                let got = reference_change(&blocks, &x, &changes, sums);
+                assert!(
+                    (got - expected).abs() < 1e-12,
+                    "{sums:?} {down}: {got} {expected}"
+                );
+            }
+        }
     }
 
     #[test]

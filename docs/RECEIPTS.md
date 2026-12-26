@@ -147,8 +147,8 @@ The full list, with the threat model, is in
   honest Vulkan node with Q4_K_M weights on an integrated GPU passed 2 of
   16 audits. `SKIPPY_EXPERIMENTAL_VULKAN_RECEIPTS=1`, set for the stages and
   for the auditor, turns on experimental profiles for the integer-dot
-  kernels with Q8_0, Q4_K_M and Q5_K_M weights. No GPU has qualified them,
-  so do not act on a failed audit made with the variable set. See
+  kernels with Q8_0, Q4_K_M and Q5_K_M weights. They were tried on one
+  NVIDIA card, and on no AMD or Intel GPU. They are not qualified, so do not act on a failed audit made with the variable set. See
   [the measurement](design/RECEIPTS_MEASUREMENTS.md#vulkan-integer-dot-profile).
 - Every matrix product of the stage runs on one backend. A stage that
   offloads only some of its layers issues no receipts, with the same

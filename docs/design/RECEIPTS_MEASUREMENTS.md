@@ -346,10 +346,41 @@ vector shader (`mul_mat_vecq.comp`, decode) does not, so each has a profile.
 
 - In the 8 honest audits, the worst column of 178 of 198 matrices was under
   1e-5. The other 20 matrices reached up to 9.6e-4, against a limit of 1e-3.
-  A likely cause is an activation that rounds to the neighbouring step, which
-  the audit repairs only past the limit. This was not traced.
-- Not measured: a GPU, a trained model, routed experts, cooperative-matrix
-  integer kernels, and the serving cost.
+- Those errors are near-ties in the activation, most often on `attn_output`.
+  The audit repairs a near-tie only past the limit, so the error of a column
+  under it is reported as it is. An auditor built to repair every column over
+  1e-5 ran 42 honest audits of a second 6-layer random-weight model, with
+  Q4_K_M, Q5_K_M and Q8_0 weights. Of 4,129 columns with q4_K, q5_K and q8_0
+  weights, it repaired 50, and all but one were then under 1e-6. The other
+  stayed at 9.9e-4 and was not traced. The 377 columns with q6_K weights
+  reached up to 2.8e-4, which near-ties do not explain.
+- 3 of those 42 audits failed, each on the check of the reply text, which
+  ended inside a character. All 8 audits of a node that served Q4_K_M or
+  Q5_K_M and claimed the other failed on the weights.
+
+The same profiles on an NVIDIA RTX 3060 (driver 610.57.04, subgroup size 32),
+with trained Qwen3 models split over two stages, 24 to 72 generated tokens, and
+a quarter of the turns sampled at temperature 0.7. "Off" sets
+`GGML_VK_DISABLE_COOPMAT=1` and `GGML_VK_DISABLE_COOPMAT2=1`, which makes
+llama.cpp use the integer-dot shaders.
+
+| Weights | Cooperative matrices | Honest audits that passed | Worst column error |
+|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | Off | 12 of 12 | 8.6e-4 |
+| Qwen3-0.6B Q5_K_M | Off | 12 of 12 | 9.8e-4 |
+| Qwen3-0.6B Q8_0 | Off | 12 of 12 | 8.2e-4 |
+| Qwen3-4B Q4_K_M | Off | 8 of 8 | 5.5e-4 |
+| Qwen3-4B Q5_K_M | Off | 8 of 8 | 6.4e-4 |
+| Qwen3-0.6B Q4_K_M | On | 8 of 8 | 3.9e-4 |
+| Qwen3-0.6B Q5_K_M | On | 8 of 8 | 4.1e-4 |
+| Qwen3-0.6B Q8_0 | On | 8 of 8 | 6.1e-6 |
+
+- A node that served one quant of Qwen3-0.6B and claimed another failed 15 of
+  15 audits.
+- With cooperative matrices off, all 15 matrices over 5e-4 were
+  `attn_output`. The ties were traced on the software driver only.
+- Not measured: an AMD or Intel GPU, routed experts, long contexts, cached
+  prefixes, several lanes, and the serving cost.
 
 ### Metal, 2026-11-11
 
