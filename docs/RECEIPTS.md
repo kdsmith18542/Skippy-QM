@@ -117,11 +117,11 @@ The full list, with the threat model, is in
   the models that it serves alone and for the splits that it coordinates,
   when `[receipts] enabled` is on.
 - The weights are F32, Q8_0, Q4_0, Q5_0, IQ4_NL, IQ4_XS or a K-quant
-  from Q2_K to Q6_K on the CPU, CUDA or Metal, the same except Q2_K on
+  from Q2_K to Q6_K on the CPU or Metal, the same except Q2_K on CUDA or
   ROCm, F16 or BF16 on the CPU or Metal, and Q4_1 or Q5_1 on Metal. Dense
   and MoE models are supported. A stage whose weights have another type
-  for its backend, for example F16 or BF16 on CUDA or ROCm, Q2_K on ROCm,
-  or Q4_1 on the CPU, CUDA or ROCm, issues no receipts. Output heads of
+  for its backend, for example F16, BF16 or Q2_K on CUDA or ROCm, or Q4_1
+  on the CPU, CUDA or ROCm, issues no receipts. Output heads of
   type Q4_K or Q5_K on CUDA or ROCm, or Q4_0 or Q4_1 on Metal, also issue
   no receipts because their small-batch kernels transform weights in ways
   the linear head check does not model. The stage serves normally, and

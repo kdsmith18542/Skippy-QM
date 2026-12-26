@@ -59,8 +59,6 @@ pub enum Profile {
     Q8MulHalfSumsDp4a,
     /// MMQ with d stored as f32 (Q8_0, Q5_0, Q3_K, Q6_K, IQ4_NL, IQ4_XS).
     Q8MulF32,
-    /// MMQ with one f32 d per 64 values (Q2_K).
-    Q8Mul64F32,
     /// CPU `quantize_row_q8_0`: d = amax/127, q = round(x·(1/d)), d stored as f16.
     CpuQ8,
     /// CPU `quantize_row_q8_K` for the K-quants: per 256 values, with `max`
@@ -85,7 +83,6 @@ impl Profile {
             Self::Q8MulHalfSums => "q8_32_mul_dh_sums",
             Self::Q8MulHalfSumsDp4a => "q8_32_mul_dh_sums_dp4a",
             Self::Q8MulF32 => "q8_32_mul_d",
-            Self::Q8Mul64F32 => "q8_64_mul_d",
             Self::CpuQ8 => "cpu_q8_0",
             Self::CpuQ8K => "cpu_q8_K",
         }
@@ -129,8 +126,7 @@ impl Profile {
             // the MMQ kernels with block sums quantize the activation as
             // the ones without
             Self::Q8MulHalfSums | Self::Q8MulHalfSumsDp4a => Self::Q8MulHalf.apply(x),
-            Self::Q8MulF32 => quantize_mul_blocks(x, 32),
-            Self::Q8Mul64F32 => quantize_mul_blocks(x, 64),
+            Self::Q8MulF32 => quantize_mul_blocks(x),
             Self::CpuQ8K => quantize_q8_k(x),
         }
     }
@@ -176,10 +172,10 @@ fn quantize_q8_blocks(profile: Profile, x: &[f32]) -> Vec<f64> {
     out
 }
 
-/// CUDA MMQ blocks of `block` values with an f32 scale.
-fn quantize_mul_blocks(x: &[f32], block: usize) -> Vec<f64> {
+/// CUDA MMQ blocks of 32 values with an f32 scale.
+fn quantize_mul_blocks(x: &[f32]) -> Vec<f64> {
     let mut out = Vec::with_capacity(x.len());
-    for values in x.chunks(block) {
+    for values in x.chunks(32) {
         let amax = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         if amax == 0.0 {
             out.extend(std::iter::repeat_n(0.0, values.len()));
@@ -235,12 +231,6 @@ mod tests {
         assert!((y[7] + 2.0).abs() < 1e-6);
         assert!((y[0] - 32.0 * 2.0 / 127.0).abs() < 1e-6);
         assert_eq!(Profile::CpuQ8K.apply(&[0.0; 256]), vec![0.0; 256]);
-        // MMQ blocks of 64 share one scale
-        let mut x = vec![1.0f32; 128];
-        x[0] = 4.0;
-        let y = Profile::Q8Mul64F32.apply(&x);
-        assert!((y[63] - 32.0 * 4.0 / 127.0).abs() < 1e-6);
-        assert!((y[64] - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -257,7 +247,6 @@ mod tests {
             Profile::Q8MulHalf,
             Profile::CpuQ8,
             Profile::Q8MulF32,
-            Profile::Q8Mul64F32,
             Profile::CpuQ8K,
         ] {
             let y = p.apply(&x);

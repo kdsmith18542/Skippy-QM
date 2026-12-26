@@ -41,7 +41,6 @@ fn block_len(profile: Profile) -> usize {
         | Profile::MetalF16
         | Profile::MetalF16Raw
         | Profile::MetalTf32Rtz => 1,
-        Profile::Q8Mul64F32 => 64,
         Profile::CpuQ8K => 256,
         Profile::Q8DivHalf
         | Profile::Q8MulHalf

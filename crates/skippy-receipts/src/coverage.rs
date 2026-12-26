@@ -197,11 +197,13 @@ mod tests {
         let reason = unauditable(&receipt("CUDA0", None), &q4_1, RUNTIME).unwrap();
         assert!(reason.contains("blk.0.attn_q.weight"), "{reason}");
         let q2_k = weights(crate::ggml_types::GGML_Q2_K, GGML_F32);
-        let reason = unauditable(&receipt("ROCm0", None), &q2_k, RUNTIME).unwrap();
-        assert!(
-            reason.contains("q2_K weights (blk.0.attn_q.weight) on Rocm"),
-            "{reason}"
-        );
+        for (backend, family) in [("CUDA0", "Cuda"), ("ROCm0", "Rocm")] {
+            let reason = unauditable(&receipt(backend, None), &q2_k, RUNTIME).unwrap();
+            assert!(
+                reason.contains(&format!("q2_K weights (blk.0.attn_q.weight) on {family}")),
+                "{reason}"
+            );
+        }
         assert_eq!(unauditable(&receipt("MTL0", None), &q4_1, RUNTIME), None);
         let head = weights(GGML_Q8_0, 19);
         assert!(unauditable(&receipt("CPU", None), &head, RUNTIME).is_some());
