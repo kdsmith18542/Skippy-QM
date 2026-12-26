@@ -47,6 +47,9 @@ ways:
 - An HTTP server on a loopback address refuses requests whose `Host` is a public
   name, so a web page cannot reach it through its own domain. A reverse proxy
   must set `Host` to `localhost` or an IP address.
+- `SKIPPY_EXPERIMENTAL_VULKAN_RECEIPTS=1` turns on experimental receipts for
+  Vulkan stages, which no GPU has qualified. llama.cpp's integer-dot kernels
+  also run on Vulkan devices with a subgroup size under 8.
 - ONNX serving is an optional `onnx` feature of `skippy-cli`. Releases leave it
   out, because ONNX Runtime needs AVX as soon as the program starts.
 
