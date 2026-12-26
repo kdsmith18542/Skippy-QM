@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use skippy_native_runtime::HostRuntimeProfile;
+use skippy_native_runtime::{HostRuntimeProfile, NativeRuntimeBackendKind, RuntimeSelection};
 use skippy_protocol::StageDevice;
 use skippy_runtime::BackendDevice;
 
@@ -91,7 +91,12 @@ impl DeviceAllocator {
     pub fn from_loaded_runtime() -> anyhow::Result<Self> {
         crate::native_runtime::ensure_native_runtime_available()?;
         Ok(Self::from_hardware(
-            &hardware::physical_hardware(),
+            // Only GPUs with a stable ID are matched, and `vulkaninfo` names
+            // GPUs without one.
+            &skippy_runtime_install::host_runtime_profile_for(&RuntimeSelection::Backend {
+                kind: NativeRuntimeBackendKind::Cpu,
+                cuda_toolkit_major: None,
+            }),
             &skippy_runtime::backend_devices()?,
         ))
     }

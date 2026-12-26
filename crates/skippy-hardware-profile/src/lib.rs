@@ -17,12 +17,46 @@ use cuda::*;
 use environment::*;
 use gpu_discovery::*;
 use platform::*;
+
+/// The host, with every backend it can run.
 pub fn host_runtime_profile() -> HostRuntimeProfile {
-    let mut gpus = detect_gpus();
+    profile_with(VulkanProbe::Full)
+}
+
+/// The host as far as a runtime for `backend` needs it. Vulkan is reported
+/// only for a Vulkan runtime, because asking starts every Vulkan driver.
+pub fn host_runtime_profile_for(backend: &NativeRuntimeBackendKind) -> HostRuntimeProfile {
+    profile_with(VulkanProbe::for_backend(backend))
+}
+
+/// How much of the host may be learned from `vulkaninfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VulkanProbe {
+    /// Whether Vulkan is available, and the names of its GPUs.
+    Full,
+    /// Only GPU names, and only when the platform names none.
+    NamesAsFallback,
+    Skip,
+}
+
+impl VulkanProbe {
+    fn for_backend(backend: &NativeRuntimeBackendKind) -> Self {
+        match backend {
+            NativeRuntimeBackendKind::Vulkan => Self::Full,
+            NativeRuntimeBackendKind::Cpu => Self::Skip,
+            _ => Self::NamesAsFallback,
+        }
+    }
+}
+
+fn profile_with(probe: VulkanProbe) -> HostRuntimeProfile {
+    let mut gpus = detect_gpus(probe);
     apply_gpu_arch_overrides(&mut gpus);
     let cuda = detect_cuda_profile(&gpus);
     let rocm = detect_rocm_profile(&gpus);
-    let vulkan = detect_vulkan_profile();
+    let vulkan = (probe == VulkanProbe::Full)
+        .then(detect_vulkan_profile)
+        .flatten();
     HostRuntimeProfile {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -447,20 +481,46 @@ deviceName         = AMD Radeon PRO W7900
     }
 
     #[test]
-    fn declared_vulkan_names_gpus_without_vulkaninfo() {
+    fn a_gpu_the_platform_names_needs_no_fallback() {
         let labels = gpu_labels_from(
-            true,
+            VulkanProbe::NamesAsFallback,
             |labels| labels.push("AMD Radeon".to_string()),
-            |_| panic!("ran vulkaninfo although Vulkan is declared"),
+            |_| panic!("ran vulkaninfo although the platform named a GPU"),
         );
         assert_eq!(labels, vec!["AMD Radeon".to_string()]);
     }
 
     #[test]
+    fn a_skipped_probe_never_runs_vulkaninfo() {
+        let labels = gpu_labels_from(
+            VulkanProbe::Skip,
+            |_| {},
+            |_| panic!("ran vulkaninfo although it was to be skipped"),
+        );
+        assert!(labels.is_empty());
+    }
+
+    #[test]
+    fn only_a_vulkan_runtime_asks_about_vulkan() {
+        use NativeRuntimeBackendKind::*;
+        assert_eq!(VulkanProbe::for_backend(&Vulkan), VulkanProbe::Full);
+        assert_eq!(VulkanProbe::for_backend(&Cpu), VulkanProbe::Skip);
+        for backend in [Cuda, Rocm, Metal] {
+            assert_eq!(
+                VulkanProbe::for_backend(&backend),
+                VulkanProbe::NamesAsFallback
+            );
+        }
+    }
+
+    #[test]
     fn vulkaninfo_names_gpus_the_platform_does_not() {
-        for (declared, platform) in [(true, None), (false, Some("AMD Radeon"))] {
+        for (probe, platform) in [
+            (VulkanProbe::NamesAsFallback, None),
+            (VulkanProbe::Full, Some("AMD Radeon")),
+        ] {
             let labels = gpu_labels_from(
-                declared,
+                probe,
                 |labels| labels.extend(platform.map(str::to_string)),
                 |labels| labels.push("NVIDIA Tegra Orin".to_string()),
             );

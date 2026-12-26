@@ -1,5 +1,6 @@
 //! Platform GPU label discovery and backend flavor hints.
 
+use crate::VulkanProbe;
 use skippy_native_runtime::NativeRuntimeBackendKind;
 use std::collections::BTreeSet;
 use std::process::Command;
@@ -64,25 +65,36 @@ pub(crate) fn parse_glibc_version(value: &str) -> Option<String> {
     ))
 }
 
-pub(crate) fn gpu_labels() -> Vec<String> {
-    gpu_labels_from(
-        crate::vulkan::declared(),
-        append_platform_gpu_labels,
-        |labels| append_command_lines(labels, "vulkaninfo", &["--summary"]),
-    )
+pub(crate) fn gpu_labels(probe: VulkanProbe) -> Vec<String> {
+    // Declared Vulkan needs `vulkaninfo` only for names.
+    let probe = if probe == VulkanProbe::Full && crate::vulkan::declared() {
+        VulkanProbe::NamesAsFallback
+    } else {
+        probe
+    };
+    gpu_labels_from(probe, append_platform_gpu_labels, |labels| {
+        if let Some(summary) = crate::vulkan::summary() {
+            let args = &["--summary"];
+            labels.extend(gpu_labels_from_command_output("vulkaninfo", args, &summary));
+        }
+    })
 }
 
-/// GPU names from the platform's own tool and from `vulkaninfo`, which starts
-/// every Vulkan driver. Where Vulkan is declared, `vulkaninfo` only runs when
-/// the platform names no GPU.
+/// GPU names from the platform's own tool and from `vulkaninfo`, as far as
+/// `probe` allows it.
 pub(crate) fn gpu_labels_from(
-    vulkan_declared: bool,
+    probe: VulkanProbe,
     platform: impl FnOnce(&mut Vec<String>),
     vulkaninfo: impl FnOnce(&mut Vec<String>),
 ) -> Vec<String> {
     let mut labels = Vec::new();
     platform(&mut labels);
-    if !vulkan_declared || labels.is_empty() {
+    let ask = match probe {
+        VulkanProbe::Full => true,
+        VulkanProbe::NamesAsFallback => labels.is_empty(),
+        VulkanProbe::Skip => false,
+    };
+    if ask {
         vulkaninfo(&mut labels);
     }
     labels.sort();

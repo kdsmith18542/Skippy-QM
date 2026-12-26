@@ -6,7 +6,7 @@ use skippy_native_runtime::{
 };
 use skippy_runtime_install::{
     NativeRuntimeCache, current_skippy_abi_version, discover_local_native_runtimes_in,
-    host_runtime_profile,
+    host_runtime_profile_for,
 };
 
 /// Fail closed when a path that requires an executing native runtime is entered
@@ -48,13 +48,13 @@ pub fn local_native_runtime_install(
         .as_deref()
         .unwrap_or(skippy_native_runtime::runtime_release_version());
     let abi = current_skippy_abi_version();
-    let profile = host_runtime_profile();
+    let selection = RuntimeSelection::parse(args.selection.as_deref())?;
+    let profile = host_runtime_profile_for(&selection);
     let cache = NativeRuntimeCache::new(
         args.cache_dir
             .as_ref()
             .context("native runtime cache directory must be supplied by the caller")?,
     );
-    let selection = RuntimeSelection::parse(args.selection.as_deref())?;
     let runtimes =
         discover_local_native_runtimes_in(&args.bundle_dirs, &cache, release, |runtime| {
             has_startup_compatibility_metadata(&runtime.manifest.runtime, &profile)
