@@ -51,8 +51,11 @@ pub(in crate::frontend) enum DraftSyncPlan {
     /// The synced tokens are a prefix of the target: prefill only the tail,
     /// given here as a range into the target prefix.
     Extend { from: usize, to: usize },
-    /// The synced tokens diverge from the target: reset and prefill the
-    /// whole prefix.
+    /// The synced tokens diverge from the target after `keep` tokens: trim the
+    /// session to those, then prefill the target up to `to`.
+    Rewind { keep: usize, to: usize },
+    /// The session holds nothing of the target: reset and prefill the whole
+    /// prefix.
     Reset,
 }
 
@@ -72,8 +75,20 @@ impl DraftSyncState {
 
     pub(in crate::frontend) fn plan(&self, context_tokens: &[i32]) -> DraftSyncPlan {
         let target = &context_tokens[..Self::target_len(context_tokens)];
-        if self.tokens.is_empty() || !target.starts_with(&self.tokens) {
+        let keep = self
+            .tokens
+            .iter()
+            .zip(target)
+            .take_while(|(held, wanted)| held == wanted)
+            .count();
+        if keep == 0 {
             return DraftSyncPlan::Reset;
+        }
+        if keep < self.tokens.len() {
+            return DraftSyncPlan::Rewind {
+                keep,
+                to: target.len(),
+            };
         }
         if target.len() == self.tokens.len() {
             return DraftSyncPlan::AlreadySynced;
@@ -86,6 +101,10 @@ impl DraftSyncState {
 
     fn record_extend(&mut self, delta: &[i32]) {
         self.tokens.extend_from_slice(delta);
+    }
+
+    fn record_trim(&mut self, keep: usize) {
+        self.tokens.truncate(keep);
     }
 
     fn record_reset(&mut self, prefix: &[i32]) {
@@ -155,24 +174,34 @@ impl DraftRunner {
         Ok(())
     }
 
-    /// Brings the draft session to `context_tokens` (all but the last token
-    /// prefilled, ready to propose from the last). Extends incrementally when
-    /// the already-synced tokens are a prefix of the target — the common case
-    /// when prior fallback proposals were accepted — and falls back to a full
-    /// reset on divergence.
+    /// Brings the draft session to `context_tokens`: all but the last token
+    /// prefilled, ready to propose from the last. Only tokens the session does
+    /// not hold yet are prefilled. A session that cannot be trimmed, such as
+    /// one with recurrent state, is reset instead.
     pub(in crate::frontend) fn sync_to_context(&mut self, context_tokens: &[i32]) -> Result<()> {
         match self.synced.plan(context_tokens) {
             DraftSyncPlan::AlreadySynced => Ok(()),
-            DraftSyncPlan::Extend { from, to } => {
-                let delta = &context_tokens[from..to];
-                self.session
-                    .prefill_chunk(delta)
-                    .context("advance draft context")?;
-                self.synced.record_extend(delta);
-                Ok(())
+            DraftSyncPlan::Extend { from, to } => self.extend(&context_tokens[from..to]),
+            DraftSyncPlan::Rewind { keep, to } => {
+                if self.session.trim_session(keep as u64).is_err() {
+                    return self.reset_to_context(context_tokens);
+                }
+                self.synced.record_trim(keep);
+                self.extend(&context_tokens[keep..to])
             }
             DraftSyncPlan::Reset => self.reset_to_context(context_tokens),
         }
+    }
+
+    fn extend(&mut self, delta: &[i32]) -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        self.session
+            .prefill_chunk(delta)
+            .context("advance draft context")?;
+        self.synced.record_extend(delta);
+        Ok(())
     }
 
     pub(in crate::frontend) fn propose(
@@ -451,11 +480,18 @@ mod tests {
     }
 
     #[test]
-    fn divergence_resets_rather_than_extending() {
+    fn divergence_rewinds_to_the_shared_prefix() {
         // Same length, different token: the KV past that point is wrong.
-        assert_eq!(state(&[1, 9]).plan(&[1, 2, 3, 4]), DraftSyncPlan::Reset);
+        assert_eq!(
+            state(&[1, 9]).plan(&[1, 2, 3, 4]),
+            DraftSyncPlan::Rewind { keep: 1, to: 3 }
+        );
         // A rejected proposal leaves the session longer than the target.
-        assert_eq!(state(&[1, 2, 3, 4]).plan(&[1, 2, 3]), DraftSyncPlan::Reset);
+        assert_eq!(
+            state(&[1, 2, 3, 4]).plan(&[1, 2, 3]),
+            DraftSyncPlan::Rewind { keep: 2, to: 2 }
+        );
+        assert_eq!(state(&[8, 9]).plan(&[1, 2, 3]), DraftSyncPlan::Reset);
     }
 
     #[test]
@@ -474,12 +510,21 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_proposal_step_forces_a_reset() {
+    fn a_rejected_proposal_step_is_trimmed_away() {
         let mut synced = state(&[1, 2]);
         synced.record_proposal_step(3);
         // The verifier rejected 3 and committed 9 instead: the draft KV holds
-        // a token the target never accepted, so the prefix cannot be reused.
-        assert_eq!(synced.plan(&[1, 2, 9, 10]), DraftSyncPlan::Reset);
+        // a token the target never accepted, and only the prefix before it can
+        // be reused.
+        assert_eq!(
+            synced.plan(&[1, 2, 9, 10]),
+            DraftSyncPlan::Rewind { keep: 2, to: 3 }
+        );
+        synced.record_trim(2);
+        assert_eq!(
+            synced.plan(&[1, 2, 9, 10]),
+            DraftSyncPlan::Extend { from: 2, to: 3 }
+        );
     }
 
     #[test]
@@ -549,14 +594,25 @@ mod tests {
         );
         incremental.sync_to_context(&extended_context)?;
         let incremental_proposal = incremental.propose(next_current, 4)?;
+
+        // The verifier rejects the second of those four proposals.
+        let correction = incremental_proposal[1] + 1;
+        let mut corrected_context = extended_context.to_vec();
+        corrected_context.extend([incremental_proposal[0], correction]);
+        assert_eq!(
+            incremental.synced.plan(&corrected_context),
+            DraftSyncPlan::Rewind { keep: 7, to: 7 }
+        );
+        incremental.sync_to_context(&corrected_context)?;
+        let rewound_proposal = incremental.propose(correction, 4)?;
         drop(incremental);
 
         let mut reset =
             DraftRunner::open(Path::new(&model_path), &config, Some(0), 4, &speculative)?;
         reset.reset_to_context(&extended_context)?;
-        let reset_proposal = reset.propose(next_current, 4)?;
-
-        assert_eq!(incremental_proposal, reset_proposal);
+        assert_eq!(incremental_proposal, reset.propose(next_current, 4)?);
+        reset.reset_to_context(&corrected_context)?;
+        assert_eq!(rewound_proposal, reset.propose(correction, 4)?);
         Ok(())
     }
 }

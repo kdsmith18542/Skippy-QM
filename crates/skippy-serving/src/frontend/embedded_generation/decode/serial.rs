@@ -215,11 +215,13 @@ impl DecodeLoop<'_, '_> {
             }
         }
         self.draft.stats.adaptive_window_final = self.draft.adaptive_window;
-        if proposal.source == "draft-model" && (decision.rejected() || reached_stop) {
+        // Also after a full accept: the window may have held fewer tokens than
+        // the draft proposed, or filler it never saw.
+        if proposal.source == "draft-model" && !reached_stop {
             let draft_reset_timer = PhaseTimer::start();
             if let Some(draft) = self.draft.runner.as_deref_mut() {
                 draft
-                    .reset_to_context(&self.tokens.context)
+                    .sync_to_context(&self.tokens.context)
                     .map_err(openai_backend_error)?;
                 self.draft.stats.draft_reset_ms += draft_reset_timer.elapsed_ms();
             }
