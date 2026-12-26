@@ -72,6 +72,10 @@ impl BackendFamily {
 /// honest node failed every audit, with 278 of 1,120 columns past
 /// [`crate::audit`]'s tolerance. bf16 was never measured on CUDA.
 ///
+/// Q2_K on CUDA has none either: MMQ stores the activation's scale per 64
+/// values and its sums per 16 as f16, which no profile models. Honest nodes
+/// had columns past the tolerance.
+///
 /// Metal picks its kernel by batch size and GPU generation: `mul_mv` /
 /// `mul_mv_ext` (`Raw`) for decode and small batches, `mul_mv_mma` (`Raw`,
 /// or `MetalMmaRaw` for `Q4_0`/`Q4_1` whose `dequantize_*` computes
@@ -94,7 +98,7 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
     };
     use Profile::{
         Bf16, CpuQ8, CpuQ8K, F16, MetalF16, MetalF16Raw, MetalMmaRaw, MetalTf32Rtz, Q8DivHalf,
-        Q8Mul64F32, Q8MulF32, Q8MulHalf, Q8MulHalfSums, Q8MulHalfSumsDp4a, Raw, Tf32Rtz,
+        Q8MulF32, Q8MulHalf, Q8MulHalfSums, Q8MulHalfSumsDp4a, Raw, Tf32Rtz,
     };
     let profiles: &'static [Profile] = match (family, weight_type) {
         (BackendFamily::Cpu | BackendFamily::Cuda | BackendFamily::Rocm, GGML_F32)
@@ -113,7 +117,6 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
         (BackendFamily::Cuda, GGML_Q5_0 | GGML_Q3_K | GGML_Q6_K | GGML_IQ4_NL | GGML_IQ4_XS) => {
             &[Q8DivHalf, Q8MulF32, F16]
         }
-        (BackendFamily::Cuda, GGML_Q2_K) => &[Q8DivHalf, Q8Mul64F32, F16],
         (BackendFamily::Rocm, GGML_Q8_0) => &[Q8DivHalf, Q8MulHalf, Q8MulF32, Raw],
         (BackendFamily::Rocm, GGML_Q4_0) => &[Q8DivHalf, Q8MulHalf, Raw],
         (BackendFamily::Rocm, GGML_Q4_K | GGML_Q5_K) => {
@@ -244,17 +247,13 @@ mod tests {
             profiles_for(BackendFamily::Cpu, GGML_BF16),
             Some(&[Profile::Bf16][..])
         );
-        // the CPU quantizes K-quant activations per 256, CUDA per 32 or 64
+        // the CPU quantizes K-quant activations per 256
         assert_eq!(
             profiles_for(BackendFamily::Cpu, GGML_Q4_K),
             Some(&[Profile::CpuQ8K][..])
         );
-        assert!(
-            profiles_for(BackendFamily::Cuda, GGML_Q2_K)
-                .unwrap()
-                .contains(&Profile::Q8Mul64F32)
-        );
-        // Q2_K MMA on ROCm uses f16 block sums that no profile models
+        // Q2_K batches use f16 block sums that no profile models
+        assert_eq!(profiles_for(BackendFamily::Cuda, GGML_Q2_K), None);
         assert_eq!(profiles_for(BackendFamily::Rocm, GGML_Q2_K), None);
         // types without a reference dequantization or a known profile have none
         assert_eq!(profiles_for(BackendFamily::Cpu, 19), None);
