@@ -434,6 +434,28 @@ block sum again in f16.
 - Not measured: Vulkan on an AMD or Intel GPU, routed experts, contexts over
   4,096, cached prefixes, and several lanes.
 
+The serving cost on an NVIDIA RTX 4060 Ti 16 GB, when the recorder copied the
+committed values to the host: both stages on one card, 1,095-token prompts,
+the means of 12 runs each, in tokens per second. Cooperative matrices are off
+except in the last row.
+
+| Setup | Qwen3-0.6B Q4_K_M prefill | Decode | Qwen3-4B Q4_K_M prefill | Decode |
+|---|---|---|---|---|
+| Receipts off | 2,009 | 119.4 | 955 | 62.5 |
+| Receipts on | 1,381 (-31%) | 113.8 (-5%) | 620 (-35%) | 60.0 (-4%) |
+| Off, `GGML_VK_DISABLE_FUSION=1` | 1,952 (-3%) | 114.0 (-5%) | 956 (0%) | 60.8 (-3%) |
+| On, `GGML_VK_DISABLE_FUSION=1` | 1,387 (-31%) | 110.3 (-8%) | 615 (-36%) | 57.6 (-8%) |
+| Off, cooperative matrices on | 2,226 (+11%) | 118.5 (-1%) | 1,472 (+54%) | 62.4 (0%) |
+
+- Both costs are over the budgets of 10% for prefill and 3% for decode.
+- Shader fusion explains little of the prefill cost.
+- The Vulkan backend now computes the digests on the device
+  (`ggml_backend_receipt_digest_buffers`, `receipt_digest.comp`).
+  `GGML_VK_DISABLE_RECEIPT_DIGEST=1` brings the copy back. On VROOOM, a turn
+  had the same stage roots both ways, 8 of 8 honest audits of a tiny
+  random-weight model passed, and a node that served Q4_K_M and claimed Q8_0
+  failed its audit. The speed on a GPU is not measured.
+
 ### Metal, 2026-11-11
 
 Measured on an Apple M6 with 24 GB, macOS 27. Two-stage Qwen3-4B split

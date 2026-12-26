@@ -5,6 +5,8 @@
 # It builds the Vulkan runtime and the CLI, generates two tiny random-weight
 # llama models (dense and MoE) with a fixed seed, serves each one with every
 # layer on lavapipe and then on the CPU, and requires the same greedy text.
+# It also compares the receipt digests of the Vulkan backend with a reference
+# BLAKE3.
 #
 # Not covered: ggml's integer-dot kernels (lavapipe does not offer them to
 # ggml), quantized weights, split stages, and anything a real GPU does.
@@ -55,6 +57,12 @@ export HOME="$WORK/home"
 export VK_DRIVER_FILES="$ICD"
 export GGML_VK_VISIBLE_DEVICES=0
 export SKIPPY_VULKAN_AVAILABLE=1
+
+LIBS=("$WORK"/native-runtimes/*/lib)
+"${CXX:-c++}" -std=c++17 -O2 -I"$LLAMA/include" -I"$LLAMA/ggml/include" -I"$LLAMA/src" \
+    "$LLAMA/src/skippy/tests/receipt_digest.cpp" -o "$WORK/receipt-digest" \
+    -L"${LIBS[0]}" -Wl,-rpath,"${LIBS[0]}" -Wl,-rpath-link,"${LIBS[0]}" -lllama -lggml -lggml-base
+"$WORK/receipt-digest" || die "the Vulkan receipt digests are wrong or missing"
 
 server=""
 stop_server() {

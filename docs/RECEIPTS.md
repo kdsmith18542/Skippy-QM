@@ -1342,13 +1342,18 @@ tables, and the numbers of earlier builds, are in
   on your hardware.
 - Prefill was about 3% slower in the same rounds: 14,880 tok/s with
   receipts on, against 15,308 tok/s with receipts off.
-- On CUDA, the recorder hashes the committed values on the GPU and copies
-  digests. Other backends copy the values to the host.
+- On CUDA, Metal and Vulkan, the recorder hashes the committed values on the
+  GPU and copies digests. A backend without that function copies the values to
+  the host, as does a Vulkan device without 64-bit shader integers or buffer
+  addresses.
 - A stage with a recorder uses the dense-mask attention and not the
   per-sequence row lists. A stage that serves more than one sequence from
   a unified cache pays for this in decode.
-- A Vulkan stage does not record. On 2026-11-10, prefill on Vulkan was 2.4
-  to 2.5 times slower with a recorder, before Vulkan lost its receipts.
+- A Vulkan stage does not record by default. With the experimental profiles
+  on and the values copied to the host, prefill on an RTX 4060 Ti was 31% to
+  35% slower and decode 4% to 5% slower. The cost with digests computed on
+  the device is not measured
+  ([the measurement](design/RECEIPTS_MEASUREMENTS.md#vulkan-integer-dot-profile)).
 - Metal does not record. On 2026-11-11, on a test build that let it
   record, decode was 1.2% slower and prefill 11.5% slower.
 - More than one lane was not measured on this build.

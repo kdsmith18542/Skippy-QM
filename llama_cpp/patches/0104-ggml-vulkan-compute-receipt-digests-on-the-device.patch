@@ -1,0 +1,1071 @@
+From 172d58011c31914bb6093a9d974b2b089c1895e2 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 26 Dec 2026 16:10:59 -0600
+Subject: [PATCH] ggml-vulkan: compute receipt digests on the device
+
+A shader hashes the columns of the committed values with BLAKE3, so a stage
+copies 32 bytes per column to the host in place of the values. A Vulkan data
+pointer does not name its buffer, so the backend exports
+ggml_backend_receipt_digest_buffers, which also gets the buffers. A device
+without 64-bit integers or buffer addresses copies the values, as does one
+with GGML_VK_DISABLE_RECEIPT_DIGEST set.
+---
+ ggml/src/ggml-vulkan/CMakeLists.txt           |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h     |   2 +
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   6 +
+ .../ggml-vulkan-receipt-digest.cpp            | 214 ++++++++++++++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   7 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  14 +
+ .../vulkan-shaders/receipt_digest.comp        | 265 ++++++++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   3 +
+ src/CMakeLists.txt                            |   7 +
+ src/skippy/receipts_digest.cpp                |  37 ++-
+ src/skippy/receipts_internal.h                |  18 +-
+ src/skippy/receipts_readback.cpp              |   6 +-
+ src/skippy/tests/receipt_digest.cpp           | 257 +++++++++++++++++
+ 13 files changed, 824 insertions(+), 13 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/ggml-vulkan-receipt-digest.cpp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/receipt_digest.comp
+ create mode 100644 src/skippy/tests/receipt_digest.cpp
+
+diff --git a/ggml/src/ggml-vulkan/CMakeLists.txt b/ggml/src/ggml-vulkan/CMakeLists.txt
+index 84b236a5c..ce7937277 100644
+--- a/ggml/src/ggml-vulkan/CMakeLists.txt
++++ b/ggml/src/ggml-vulkan/CMakeLists.txt
+@@ -72,6 +72,7 @@ if (Vulkan_FOUND)
+                              ggml-vulkan-common.h
+                              ggml-vulkan-buffers.cpp
+                              ggml-vulkan-comm.cpp
++                             ggml-vulkan-receipt-digest.cpp
+                              ggml-vulkan-debug.cpp
+                             )
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 262fa8876..e81ca257e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -248,6 +248,8 @@ ggml_backend_reg_t ggml_backend_vk_reg();
+ 
+ // comm
+ #if !defined(_WIN32)
++bool ggml_backend_vk_receipt_digest(ggml_backend_t backend, const uint64_t * descs, const ggml_backend_buffer_t * buffers,
++        int n_descs, const uint32_t * cells, int n_cells, ggml_backend_buffer_t out_buffer, void * out);
+ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends);
+ void ggml_backend_vk_comm_free(void * comm_ctx);
+ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tensors);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 026ad8935..022fd364e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -634,6 +634,12 @@ struct vk_op_topk_radix_push_constants {
+     uint32_t n_stream; // QSA only
+ };
+ 
++struct vk_op_receipt_digest_push_constants {
++    uint32_t n_descs;
++    uint32_t n_items;
++    uint32_t first_item;
++};
++
+ struct vk_op_im2col_push_constants {
+     uint64_t dst_addr;
+     uint32_t batch_offset; uint32_t offset_delta;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-receipt-digest.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-receipt-digest.cpp
+new file mode 100644
+index 000000000..ace0c6e2a
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-receipt-digest.cpp
+@@ -0,0 +1,214 @@
++// BLAKE3 digests of tensor columns, computed on the device for Skippy's
++// receipts. The shader is vulkan-shaders/receipt_digest.comp.
++
++#include "ggml-vulkan-common.h"
++
++// One value's columns, as receipt_digest.comp reads them.
++struct vk_receipt_digest_desc {
++    uint32_t addr_lo;
++    uint32_t addr_hi;
++    uint32_t seg_bytes;
++    uint32_t seg_stride;
++    uint32_t n_segs;
++    uint32_t col_stride_lo;
++    uint32_t col_stride_hi;
++    uint32_t flags;
++    uint32_t message_bytes;
++    uint32_t message_chunks;
++    uint32_t first_chunk;
++    uint32_t first_message;
++};
++
++static constexpr uint64_t receipt_digest_conversion = 0xff;
++static constexpr uint64_t receipt_digest_cells = 1u << 8;
++static constexpr uint64_t receipt_digest_unsigned_zero = 1u << 9;
++
++// The device address of `data`, a pointer into the Vulkan buffer `buffer`
++// with `bytes` readable bytes after it, or 0.
++static uint64_t ggml_vk_receipt_digest_address(const vk_device & device, ggml_backend_buffer_t buffer, uint64_t data, uint64_t bytes) {
++    if (buffer == nullptr || !ggml_backend_buffer_is_vk(buffer)) {
++        return 0;
++    }
++    const vk_buffer & buf = ((ggml_backend_vk_buffer_context *) buffer->context)->dev_buffer;
++    const uint64_t base = (uint64_t) (uintptr_t) vk_ptr_base;
++    if (buf == nullptr || buf->device != device || buf->bda_addr == 0 || data < base) {
++        return 0;
++    }
++    const uint64_t offset = data - base;
++    if (offset > buf->size || bytes > buf->size - offset) {
++        return 0;
++    }
++    return buf->bda_addr + offset;
++}
++
++// Fills `out` from the 8-word descriptor `desc`; false when the shader cannot
++// read it. All sizes but the column stride fit 32 bits.
++static bool ggml_vk_receipt_digest_describe(const vk_device & device, const uint64_t * desc, ggml_backend_buffer_t buffer,
++        const uint32_t * cells, uint64_t n_cells, vk_receipt_digest_desc & out) {
++    const uint64_t seg_bytes = desc[1];
++    const uint64_t seg_stride = desc[2];
++    const uint64_t n_segs = desc[3];
++    const uint64_t col_stride = desc[4];
++    const uint64_t n_cols = desc[5];
++    const uint64_t flags = desc[6];
++    const uint64_t conversion = flags & receipt_digest_conversion;
++    const uint64_t element = conversion == 0 ? 4 : 2;
++    const uint64_t limit = 1u << 31;
++    if (conversion > 2 || (flags & ~(receipt_digest_conversion | receipt_digest_cells | receipt_digest_unsigned_zero)) != 0 ||
++            desc[7] != 0) {
++        return false;
++    }
++    if (seg_bytes == 0 || n_segs == 0 || seg_bytes >= limit || seg_stride >= limit || n_segs >= limit || n_cols >= limit ||
++            seg_bytes * n_segs >= limit || seg_stride * (n_segs - 1) >= limit - seg_bytes) {
++        return false;
++    }
++    if (desc[0] % element != 0 || seg_bytes % element != 0 || seg_stride % element != 0 || col_stride % element != 0) {
++        return false;
++    }
++    uint64_t last_col = n_cols > 0 ? n_cols - 1 : 0;
++    if ((flags & receipt_digest_cells) != 0) {
++        if (n_cols > n_cells) {
++            return false;
++        }
++        last_col = 0;
++        for (uint64_t i = 0; i < n_cols; ++i) {
++            last_col = std::max<uint64_t>(last_col, cells[i]);
++        }
++    }
++    if (last_col > 0 && col_stride > (UINT64_MAX >> 1) / last_col) {
++        return false;
++    }
++    const uint64_t span = last_col * col_stride + (n_segs - 1) * seg_stride + seg_bytes;
++    const uint64_t addr = ggml_vk_receipt_digest_address(device, buffer, desc[0], span);
++    if (addr == 0) {
++        return false;
++    }
++    const uint64_t message_bytes = seg_bytes * n_segs * (conversion == 0 ? 1 : 2);
++    out.addr_lo = (uint32_t) addr;
++    out.addr_hi = (uint32_t) (addr >> 32);
++    out.seg_bytes = (uint32_t) seg_bytes;
++    out.seg_stride = (uint32_t) seg_stride;
++    out.n_segs = (uint32_t) n_segs;
++    out.col_stride_lo = (uint32_t) col_stride;
++    out.col_stride_hi = (uint32_t) (col_stride >> 32);
++    out.flags = (uint32_t) flags;
++    out.message_bytes = (uint32_t) message_bytes;
++    out.message_chunks = (uint32_t) CEIL_DIV(message_bytes, (uint64_t) 1024);
++    return true;
++}
++
++static void ggml_vk_receipt_digest_dispatch(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline & pipeline,
++        const std::initializer_list<vk::DescriptorBufferInfo> & buffers, uint32_t n_descs, uint32_t n_items) {
++    const uint64_t most = (uint64_t) ctx->device->properties.limits.maxComputeWorkGroupCount[0] * pipeline->wg_denoms[0];
++    for (uint64_t first = 0; first < n_items; first += most) {
++        const vk_op_receipt_digest_push_constants pc = { n_descs, n_items, (uint32_t) first };
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, buffers, pc,
++                { (uint32_t) std::min<uint64_t>(most, n_items - first), 1, 1 });
++    }
++}
++
++// Queues the digests of `n_descs` values after the work `backend` already
++// has. The descriptors are the ones of ggml-cuda/receipt-digest.cuh; since a
++// data pointer does not name its buffer on this backend, `buffers` has the
++// buffer of each value and `out_buffer` the one of `out`. The digests, 32
++// bytes per column, go to `out`. False, with nothing queued, when the device
++// cannot hash or cannot read a value.
++//
++// The device reads the descriptors from one of a few buffers used in turn, so
++// a caller has fewer digests under way than there are buffers.
++bool ggml_backend_vk_receipt_digest(ggml_backend_t backend, const uint64_t * descs, const ggml_backend_buffer_t * buffers,
++        int n_descs, const uint32_t * cells, int n_cells, ggml_backend_buffer_t out_buffer, void * out) {
++    if (!ggml_backend_is_vk(backend) || descs == nullptr || buffers == nullptr || n_descs <= 0 || n_cells < 0 ||
++            (n_cells > 0 && cells == nullptr)) {
++        return false;
++    }
++    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
++    vk_device & device = ctx->device;
++    if (!device->receipt_digest) {
++        return false;
++    }
++
++    std::vector<vk_receipt_digest_desc> plan(n_descs);
++    uint64_t n_chunks = 0;
++    uint64_t n_messages = 0;
++    bool merge = false;
++    for (int i = 0; i < n_descs; ++i) {
++        const uint64_t n_cols = descs[8 * i + 5];
++        if (!ggml_vk_receipt_digest_describe(device, descs + 8 * i, buffers[i], cells, n_cells, plan[i])) {
++            return false;
++        }
++        plan[i].first_chunk = (uint32_t) n_chunks;
++        plan[i].first_message = (uint32_t) n_messages;
++        n_chunks += n_cols * plan[i].message_chunks;
++        n_messages += n_cols;
++        merge = merge || plan[i].message_chunks > 1;
++        if (n_chunks >= UINT32_MAX || n_messages >= UINT32_MAX) {
++            return false;
++        }
++    }
++    if (n_messages == 0) {
++        return true;
++    }
++
++    const vk::PhysicalDeviceLimits & limits = device->properties.limits;
++    const uint64_t out_bytes = n_messages * 32;
++    const uint64_t cvs_bytes = merge ? n_chunks * 32 : 32;
++    if (ggml_vk_receipt_digest_address(device, out_buffer, (uint64_t) (uintptr_t) out, out_bytes) == 0 ||
++            out_bytes > limits.maxStorageBufferRange || cvs_bytes > limits.maxStorageBufferRange) {
++        return false;
++    }
++    const uint64_t out_offset = (uint64_t) (uintptr_t) out - (uint64_t) (uintptr_t) vk_ptr_base;
++    if (out_offset % limits.minStorageBufferOffsetAlignment != 0) {
++        return false;
++    }
++
++    const size_t desc_bytes = plan.size() * sizeof(vk_receipt_digest_desc);
++    const size_t cells_offset = GGML_PAD(desc_bytes, limits.minStorageBufferOffsetAlignment);
++    const size_t cells_bytes = std::max(n_cells, 1) * sizeof(uint32_t);
++    const size_t plan_bytes = cells_offset + cells_bytes;
++    vk_buffer & plan_buffer = ctx->receipt_digest_plans[ctx->receipt_digest_next];
++    const bool grow_plan = plan_buffer == nullptr || plan_buffer->size < plan_bytes;
++    const bool grow_cvs = ctx->receipt_digest_cvs == nullptr || ctx->receipt_digest_cvs->size < cvs_bytes;
++    if (grow_plan || grow_cvs) {
++        // earlier digests may still use the buffers
++        ggml_vk_synchronize(ctx);
++        try {
++            if (grow_plan) {
++                ggml_vk_destroy_buffer(plan_buffer);
++                plan_buffer = ggml_vk_create_buffer_check(device, plan_bytes + plan_bytes / 4,
++                        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
++            }
++            if (grow_cvs) {
++                ggml_vk_destroy_buffer(ctx->receipt_digest_cvs);
++                ctx->receipt_digest_cvs = ggml_vk_create_buffer_device(device,
++                        std::min<uint64_t>(cvs_bytes + cvs_bytes / 4, limits.maxStorageBufferRange));
++            }
++        } catch (const vk::SystemError &) {
++            return false;
++        }
++    }
++    ctx->receipt_digest_next = (ctx->receipt_digest_next + 1) % ctx->receipt_digest_plans.size();
++    memcpy(plan_buffer->ptr, plan.data(), desc_bytes);
++    if (n_cells > 0) {
++        memcpy((uint8_t *) plan_buffer->ptr + cells_offset, cells, n_cells * sizeof(uint32_t));
++    }
++
++    const vk_buffer & out_buf = ((ggml_backend_vk_buffer_context *) out_buffer->context)->dev_buffer;
++    const std::initializer_list<vk::DescriptorBufferInfo> bindings = {
++        { plan_buffer->buffer, 0, desc_bytes },
++        { plan_buffer->buffer, cells_offset, cells_bytes },
++        { ctx->receipt_digest_cvs->buffer, 0, cvs_bytes },
++        { out_buf->buffer, out_offset, out_bytes },
++    };
++    vk_context subctx = ggml_vk_get_compute_ctx(ctx);
++    // the graph writes the values, and the previous digests the chaining values
++    ggml_vk_sync_buffers(ctx, subctx);
++    ggml_vk_receipt_digest_dispatch(ctx, subctx, device->pipeline_receipt_digest_chunks, bindings, n_descs, (uint32_t) n_chunks);
++    if (merge) {
++        ggml_vk_sync_buffers(ctx, subctx);
++        ggml_vk_receipt_digest_dispatch(ctx, subctx, device->pipeline_receipt_digest_merge, bindings, n_descs, (uint32_t) n_messages);
++    }
++    ggml_vk_sync_buffers(ctx, subctx);
++    return true;
++}
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index dd6838031..a85cd2ef0 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -999,6 +999,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_top_k_mask_f32;
+     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
+     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
++    vk_pipeline pipeline_receipt_digest_chunks, pipeline_receipt_digest_merge;
+     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
+     vk_pipeline pipeline_timestep_embedding_f32;
+     vk_pipeline pipeline_conv_transpose_1d_f32;
+@@ -1062,6 +1063,8 @@ struct vk_device_struct {
+     ggml_backend_buffer_type buffer_type;
+ 
+     bool disable_fusion;
++    // the device can run receipt_digest.comp
++    bool receipt_digest;
+     std::atomic<bool> fusion_stats_enabled {false};
+     std::mutex fusion_mutex;
+     std::map<std::string, uint64_t> fusion_counts;
+@@ -1316,6 +1319,10 @@ struct ggml_backend_vk_context {
+     ggml_vk_garbage_collector gc;
+     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
+     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
++    // receipt digests: descriptors, in buffers used in turn, and chaining values
++    std::array<vk_buffer, 4> receipt_digest_plans;
++    size_t receipt_digest_next = 0;
++    vk_buffer receipt_digest_cvs;
+     vk::Fence fence, almost_ready_fence;
+     bool submit_pending {};
+     bool almost_ready_fence_pending {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 970faee9a..c6075c004 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4132,6 +4132,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         IM2COL()
+     }
+ 
++    if (device->receipt_digest) {
++        ggml_vk_create_pipeline(device, device->pipeline_receipt_digest_chunks, "receipt_digest_chunks", receipt_digest_chunks_len, receipt_digest_chunks_data, "main", 4, sizeof(vk_op_receipt_digest_push_constants), {64, 1, 1}, {}, 1, true);
++        ggml_vk_create_pipeline(device, device->pipeline_receipt_digest_merge, "receipt_digest_merge", receipt_digest_merge_len, receipt_digest_merge_data, "main", 4, sizeof(vk_op_receipt_digest_push_constants), {64, 1, 1}, {}, 1, true);
++    }
++
+     ggml_vk_create_pipeline(device, device->pipeline_timestep_embedding_f32, "timestep_embedding_f32", timestep_embedding_f32_len, timestep_embedding_f32_data, "main", 2, sizeof(vk_op_timestep_embedding_push_constants), {256, 1, 1}, {}, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_conv_transpose_1d_f32, "conv_transpose_1d_f32", conv_transpose_1d_f32_len, conv_transpose_1d_f32_data, "main", 3, sizeof(vk_op_conv_transpose_1d_push_constants), {1, 1, 1}, {}, 1);
+@@ -5181,6 +5186,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         device->shader_int64 = device_features2.features.shaderInt64;
+         device->buffer_device_address = vk12_features.bufferDeviceAddress;
++        device->receipt_digest = device->shader_int64 && device->buffer_device_address &&
++                getenv("GGML_VK_DISABLE_RECEIPT_DIGEST") == nullptr;
+         device->vulkan_memory_model = vk12_features.vulkanMemoryModel;
+         device->shader_clock = shader_clock_support && shader_clock_features.shaderDeviceClock;
+ 
+@@ -14163,6 +14170,10 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
+     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
+     ggml_vk_destroy_buffer(ctx->sync_staging);
++    for (vk_buffer & plan : ctx->receipt_digest_plans) {
++        ggml_vk_destroy_buffer(plan);
++    }
++    ggml_vk_destroy_buffer(ctx->receipt_digest_cvs);
+ 
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+     ctx->prealloc_y_last_tensor_used = nullptr;
+@@ -17606,6 +17617,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+         return (void *) ggml_backend_vk_comm_allreduce_tensor;
+     }
+ #endif
++    if (strcmp(name, "ggml_backend_receipt_digest_buffers") == 0) {
++        return (void *) ggml_backend_vk_receipt_digest;
++    }
+     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
+         return (void *) ggml_backend_vk_fusion_get;
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/receipt_digest.comp b/ggml/src/ggml-vulkan/vulkan-shaders/receipt_digest.comp
+new file mode 100644
+index 000000000..1851cee7d
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/receipt_digest.comp
+@@ -0,0 +1,265 @@
++#version 450
++
++// BLAKE3 (unkeyed hash, 32-byte output) of the columns of tensors, for
++// Skippy's receipts. One invocation compresses one 1 KiB chunk of a message;
++// with MERGE, one invocation merges a message's chunk chaining values into
++// its root. The host side is ggml-vulkan-receipt-digest.cpp.
++
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++
++layout (push_constant) uniform parameter
++{
++    uint n_descs;
++    uint n_items;
++    uint first_item;
++} p;
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++struct Desc {
++    uint addr_lo;
++    uint addr_hi;
++    uint seg_bytes;
++    uint seg_stride;
++    uint n_segs;
++    uint col_stride_lo;
++    uint col_stride_hi;
++    uint flags;
++    uint message_bytes;
++    uint message_chunks;
++    uint first_chunk;
++    uint first_message;
++};
++
++layout (binding = 0) readonly buffer D {Desc descs[];};
++layout (binding = 1) readonly buffer L {uint cells[];};
++layout (binding = 2) buffer C {uvec4 cvs[];};
++layout (binding = 3) writeonly buffer O {uvec4 digests[];};
++
++layout (buffer_reference, std430, buffer_reference_align = 4) readonly buffer Word {uint w;};
++
++const uint CHUNK_START = 1;
++const uint CHUNK_END   = 2;
++const uint PARENT      = 4;
++const uint ROOT        = 8;
++
++const uint CONVERSION    = 0xff;
++const uint RAW           = 0;
++const uint F16           = 1;
++const uint CELLS         = 1 << 8;
++const uint UNSIGNED_ZERO = 1 << 9;
++
++const uint IV[8] = uint[8](
++    0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au, 0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u);
++
++uint cv[8];
++uint m[16];
++
++uint rotr(uint x, int n) {
++    return (x >> n) | (x << (32 - n));
++}
++
++#define G(a, b, c, d, x, y)  \
++    a += b + (x);            \
++    d = rotr(d ^ a, 16);     \
++    c += d;                  \
++    b = rotr(b ^ c, 12);     \
++    a += b + (y);            \
++    d = rotr(d ^ a, 8);      \
++    c += d;                  \
++    b = rotr(b ^ c, 7);
++
++#define ROUND(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) \
++    G(v0, v4,  v8, v12, m[a0],  m[a1])  \
++    G(v1, v5,  v9, v13, m[a2],  m[a3])  \
++    G(v2, v6, v10, v14, m[a4],  m[a5])  \
++    G(v3, v7, v11, v15, m[a6],  m[a7])  \
++    G(v0, v5, v10, v15, m[a8],  m[a9])  \
++    G(v1, v6, v11, v12, m[a10], m[a11]) \
++    G(v2, v7,  v8, v13, m[a12], m[a13]) \
++    G(v3, v4,  v9, v14, m[a14], m[a15])
++
++// Compresses the block `m` into `cv`. No message has 2^32 chunks.
++void compress(const uint counter, const uint block_len, const uint flags) {
++    uint v0 = cv[0], v1 = cv[1], v2 = cv[2], v3 = cv[3];
++    uint v4 = cv[4], v5 = cv[5], v6 = cv[6], v7 = cv[7];
++    uint v8 = IV[0], v9 = IV[1], v10 = IV[2], v11 = IV[3];
++    uint v12 = counter, v13 = 0, v14 = block_len, v15 = flags;
++
++    ROUND( 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15)
++    ROUND( 2,  6,  3, 10,  7,  0,  4, 13,  1, 11, 12,  5,  9, 14, 15,  8)
++    ROUND( 3,  4, 10, 12, 13,  2,  7, 14,  6,  5,  9,  0, 11, 15,  8,  1)
++    ROUND(10,  7, 12,  9, 14,  3, 13, 15,  4,  0, 11,  2,  5,  8,  1,  6)
++    ROUND(12, 13,  9, 11, 15, 10, 14,  8,  7,  2,  5,  3,  0,  1,  6,  4)
++    ROUND( 9, 14, 11,  5,  8, 12, 15,  1, 13,  3,  0, 10,  2,  6,  4,  7)
++    ROUND(11, 15,  5,  0,  1,  9,  8,  6, 14, 10,  2, 12,  3,  4,  7, 13)
++
++    cv[0] = v0 ^ v8;  cv[1] = v1 ^ v9;  cv[2] = v2 ^ v10; cv[3] = v3 ^ v11;
++    cv[4] = v4 ^ v12; cv[5] = v5 ^ v13; cv[6] = v6 ^ v14; cv[7] = v7 ^ v15;
++}
++
++void start_cv() {
++    [[unroll]] for (uint i = 0; i < 8; ++i) {
++        cv[i] = IV[i];
++    }
++}
++
++#ifndef MERGE
++
++// The f32 bits of a half, with integers: no flushed subnormals, whatever the
++// device's float controls are.
++uint f16_to_f32(const uint h) {
++    const uint sign = (h & 0x8000u) << 16;
++    const uint exponent = (h >> 10) & 0x1fu;
++    const uint mantissa = h & 0x3ffu;
++    if (exponent == 0x1f) {
++        return sign | 0x7f800000u | (mantissa << 13) | (mantissa != 0 ? 0x400000u : 0u);
++    }
++    if (exponent != 0) {
++        return sign | ((exponent + 112) << 23) | (mantissa << 13);
++    }
++    if (mantissa == 0) {
++        return sign;
++    }
++    const uint top = findMSB(mantissa);
++    return sign | ((top + 103) << 23) | ((mantissa << (23 - top)) & 0x7fffffu);
++}
++
++// Word `w` of the column at `column`, as the message holds it.
++uint message_word(const Desc d, const uint64_t column, const uint w) {
++    const uint conversion = d.flags & CONVERSION;
++    uint word;
++    if (conversion == RAW) {
++        const uint at = w * 4;
++        const uint seg = d.n_segs == 1 ? 0 : at / d.seg_bytes;
++        word = Word(column + uint64_t(seg * d.seg_stride + (at - seg * d.seg_bytes))).w;
++    } else {
++        const uint at = w * 2;
++        const uint seg = d.n_segs == 1 ? 0 : at / d.seg_bytes;
++        const uint64_t addr = column + uint64_t(seg * d.seg_stride + (at - seg * d.seg_bytes));
++        const uint pair = Word(addr & ~uint64_t(3)).w;
++        const uint bits = (uint(addr) & 2) != 0 ? pair >> 16 : pair & 0xffffu;
++        word = conversion == F16 ? f16_to_f32(bits) : bits << 16;
++    }
++    return (d.flags & UNSIGNED_ZERO) != 0 && word == 0x80000000u ? 0u : word;
++}
++
++void main() {
++    if (gl_GlobalInvocationID.x >= p.n_items - p.first_item) {
++        return;
++    }
++    const uint item = p.first_item + gl_GlobalInvocationID.x;
++    uint lo = 0;
++    uint hi = p.n_descs - 1;
++    while (lo < hi) {
++        const uint mid = (lo + hi + 1) / 2;
++        if (descs[mid].first_chunk <= item) {
++            lo = mid;
++        } else {
++            hi = mid - 1;
++        }
++    }
++    const Desc d = descs[lo];
++    const uint local = item - d.first_chunk;
++    const uint col = local / d.message_chunks;
++    const uint chunk = local - col * d.message_chunks;
++    const uint row = (d.flags & CELLS) != 0 ? cells[col] : col;
++    const uint64_t column = (uint64_t(d.addr_hi) << 32 | uint64_t(d.addr_lo)) +
++        uint64_t(row) * (uint64_t(d.col_stride_hi) << 32 | uint64_t(d.col_stride_lo));
++
++    const uint first_word = chunk * 256;
++    const uint n_words = min(256, d.message_bytes / 4 - first_word);
++    const uint n_blocks = (n_words + 15) / 16;
++
++    start_cv();
++    for (uint b = 0; b < n_blocks; ++b) {
++        const uint n = min(16, n_words - b * 16);
++        [[unroll]] for (uint i = 0; i < 16; ++i) {
++            m[i] = i < n ? message_word(d, column, first_word + b * 16 + i) : 0u;
++        }
++        uint flags = b == 0 ? CHUNK_START : 0;
++        if (b == n_blocks - 1) {
++            flags |= CHUNK_END | (d.message_chunks == 1 ? ROOT : 0);
++        }
++        compress(chunk, n * 4, flags);
++    }
++
++    const uvec4 first = uvec4(cv[0], cv[1], cv[2], cv[3]);
++    const uvec4 second = uvec4(cv[4], cv[5], cv[6], cv[7]);
++    if (d.message_chunks == 1) {
++        digests[2 * (d.first_message + col)] = first;
++        digests[2 * (d.first_message + col) + 1] = second;
++    } else {
++        cvs[2 * item] = first;
++        cvs[2 * item + 1] = second;
++    }
++}
++
++#else
++
++// a message's stack of chaining values: enough for 2^32 chunks
++const uint MAX_DEPTH = 32;
++
++uvec4 stack[2 * MAX_DEPTH];
++
++// Merges the node on top of the stack with the node `right`, into `right`.
++void merge(const uint depth, inout uvec4 right[2], const uint flags) {
++    [[unroll]] for (uint i = 0; i < 4; ++i) {
++        m[i] = stack[2 * depth][i];
++        m[i + 4] = stack[2 * depth + 1][i];
++        m[i + 8] = right[0][i];
++        m[i + 12] = right[1][i];
++    }
++    start_cv();
++    compress(0, 64, flags);
++    right[0] = uvec4(cv[0], cv[1], cv[2], cv[3]);
++    right[1] = uvec4(cv[4], cv[5], cv[6], cv[7]);
++}
++
++void main() {
++    if (gl_GlobalInvocationID.x >= p.n_items - p.first_item) {
++        return;
++    }
++    const uint item = p.first_item + gl_GlobalInvocationID.x;
++    uint lo = 0;
++    uint hi = p.n_descs - 1;
++    while (lo < hi) {
++        const uint mid = (lo + hi + 1) / 2;
++        if (descs[mid].first_message <= item) {
++            lo = mid;
++        } else {
++            hi = mid - 1;
++        }
++    }
++    const uint n_chunks = descs[lo].message_chunks;
++    if (n_chunks == 1) {
++        return;
++    }
++    const uint base = descs[lo].first_chunk + (item - descs[lo].first_message) * n_chunks;
++
++    uint depth = 0;
++    uvec4 node[2];
++    for (uint c = 0; c + 1 < n_chunks; ++c) {
++        node[0] = cvs[2 * (base + c)];
++        node[1] = cvs[2 * (base + c) + 1];
++        for (uint total = c + 1; (total & 1) == 0; total >>= 1) {
++            --depth;
++            merge(depth, node, PARENT);
++        }
++        stack[2 * depth] = node[0];
++        stack[2 * depth + 1] = node[1];
++        ++depth;
++    }
++    node[0] = cvs[2 * (base + n_chunks - 1)];
++    node[1] = cvs[2 * (base + n_chunks - 1) + 1];
++    while (depth > 0) {
++        --depth;
++        merge(depth, node, PARENT | (depth == 0 ? ROOT : 0));
++    }
++    digests[2 * item] = node[0];
++    digests[2 * item + 1] = node[1];
++}
++
++#endif
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index bac0fcfc0..f13172b5a 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1104,6 +1104,9 @@ void process_shaders() {
+         }
+     }
+ 
++    string_to_spv("receipt_digest_chunks", "receipt_digest.comp", {});
++    string_to_spv("receipt_digest_merge", "receipt_digest.comp", {{"MERGE", "1"}});
++
+     string_to_spv("out_prod_f32", "out_prod.comp", {});
+ 
+     string_to_spv("timestep_embedding_f32", "timestep_embedding.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 914932612..0835383c9 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -335,6 +335,13 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     set_tests_properties(skippy_mtp_width PROPERTIES FIXTURES_REQUIRED mtp-width-model)
+ 
+ 
++    add_executable(skippy-receipt-digest skippy/tests/receipt_digest.cpp)
++    target_include_directories(skippy-receipt-digest PRIVATE .)
++    target_compile_features(skippy-receipt-digest PRIVATE cxx_std_17)
++    target_link_libraries(skippy-receipt-digest PRIVATE llama)
++    add_test(NAME skippy_receipt_digest COMMAND skippy-receipt-digest)
++    set_tests_properties(skippy_receipt_digest PROPERTIES SKIP_RETURN_CODE 77)
++
+     add_executable(skippy-profile-residency skippy/tests/profile_residency.cpp)
+     target_include_directories(skippy-profile-residency PRIVATE .)
+     target_compile_definitions(skippy-profile-residency PRIVATE LLAMA_STAGE_BUILD_TESTS)
+diff --git a/src/skippy/receipts_digest.cpp b/src/skippy/receipts_digest.cpp
+index e4944141f..6eb3bf1e1 100644
+--- a/src/skippy/receipts_digest.cpp
++++ b/src/skippy/receipts_digest.cpp
+@@ -2,8 +2,8 @@
+ // them. A recorder that copies 32 bytes per value instead of the value moves
+ // about a thousandth of the bytes over the host link.
+ //
+-// The device's backend exports "ggml_backend_receipt_digest" (the CUDA
+-// backend does). Each value column becomes one message, in the order the
++// The device's backend exports "ggml_backend_receipt_digest" (CUDA and Metal)
++// or "ggml_backend_receipt_digest_buffers" (Vulkan). Each value column becomes one message, in the order the
+ // readback would report its bytes: f32 or i32 elements, i0 fastest, skipping
+ // the token axis; f16 and bf16 elements become f32 on the device; a stored row
+ // is its cache row as stored. A value the device cannot read that way, or one
+@@ -104,14 +104,35 @@ void rows_desc(const ggml_tensor * rows, size_t n_tokens, uint64_t desc[8]) {
+ 
+ }  // namespace
+ 
+-skippy_receipt_digest_fn skippy_receipt_digest_proc(ggml_backend_t backend) {
++static void * digest_proc(ggml_backend_t backend, const char * name) {
+     ggml_backend_dev_t dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+     ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+-    if (reg == nullptr) {
+-        return nullptr;
++    return reg != nullptr ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
++}
++
++static skippy_receipt_digest_fn digest_fn(ggml_backend_t backend) {
++    return reinterpret_cast<skippy_receipt_digest_fn>(digest_proc(backend, "ggml_backend_receipt_digest"));
++}
++
++static skippy_receipt_digest_buffers_fn digest_buffers_fn(ggml_backend_t backend) {
++    return reinterpret_cast<skippy_receipt_digest_buffers_fn>(
++            digest_proc(backend, "ggml_backend_receipt_digest_buffers"));
++}
++
++bool skippy_receipt_can_digest(ggml_backend_t backend) {
++    return digest_fn(backend) != nullptr || digest_buffers_fn(backend) != nullptr;
++}
++
++bool skippy_receipt_run_digests(
++        ggml_backend_t backend, skippy_receipt_digest_plan & plan, ggml_backend_buffer_t out_buffer, void * out) {
++    const int n_descs = static_cast<int>(plan.descs.size() / 8);
++    const int n_cells = static_cast<int>(plan.cells.size());
++    if (skippy_receipt_digest_fn digest = digest_fn(backend)) {
++        return digest(backend, plan.descs.data(), n_descs, plan.cells.data(), n_cells, plan.bases.data(), out);
+     }
+-    return reinterpret_cast<skippy_receipt_digest_fn>(
+-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_receipt_digest"));
++    skippy_receipt_digest_buffers_fn digest = digest_buffers_fn(backend);
++    return digest != nullptr && digest(backend, plan.descs.data(), plan.buffers.data(), n_descs, plan.cells.data(),
++            n_cells, out_buffer, out);
+ }
+ 
+ bool skippy_receipt_plan_digests(const skippy_receipt_capture & capture, ggml_backend_t compute,
+@@ -121,6 +142,7 @@ bool skippy_receipt_plan_digests(const skippy_receipt_capture & capture, ggml_ba
+         return false;
+     }
+     plan.descs.clear();
++    plan.buffers.clear();
+     plan.first.assign(capture.targets.size(), skippy_receipt_digest_plan::ON_HOST);
+     plan.cells = cells;
+     plan.n_digests = 0;
+@@ -142,6 +164,7 @@ bool skippy_receipt_plan_digests(const skippy_receipt_capture & capture, ggml_ba
+             desc[6] |= DIGEST_UNSIGNED_ZERO;
+         }
+         plan.descs.insert(plan.descs.end(), desc, desc + 8);
++        plan.buffers.push_back(root_of(target.rows != nullptr ? target.rows : target.tensor)->buffer);
+         plan.first[i] = plan.n_digests;
+         plan.n_digests += desc[5];
+     }
+diff --git a/src/skippy/receipts_internal.h b/src/skippy/receipts_internal.h
+index a5de93465..ec475bafe 100644
+--- a/src/skippy/receipts_internal.h
++++ b/src/skippy/receipts_internal.h
+@@ -372,6 +372,8 @@ bool skippy_receipt_eval(ggml_tensor * t, bool ask, void * user_data);
+ struct skippy_receipt_digest_plan {
+     static constexpr uint64_t ON_HOST = UINT64_MAX;
+     std::vector<uint64_t> descs;
++    // per descriptor: the buffer that holds the value
++    std::vector<ggml_backend_buffer_t> buffers;
+     std::vector<uint64_t> first;
+     std::vector<uint32_t> cells;
+     // scratch of the digest function: 2 * (descriptors + 1) words
+@@ -382,8 +384,20 @@ struct skippy_receipt_digest_plan {
+ using skippy_receipt_digest_fn = bool (*)(ggml_backend_t backend, const uint64_t * descs, int n_descs,
+         const uint32_t * cells, int n_cells, uint64_t * bases, void * out);
+ 
+-// The backend's receipt digest function, or null when its device cannot hash.
+-skippy_receipt_digest_fn skippy_receipt_digest_proc(ggml_backend_t backend);
++// The same for a backend whose data pointers do not name their buffer, such
++// as Vulkan: it also gets the buffer of each value and the one of `out`, and
++// it has read the plan when it returns.
++using skippy_receipt_digest_buffers_fn = bool (*)(ggml_backend_t backend, const uint64_t * descs,
++        const ggml_backend_buffer_t * buffers, int n_descs, const uint32_t * cells, int n_cells,
++        ggml_backend_buffer_t out_buffer, void * out);
++
++// Whether the backend has one of the two digest functions.
++bool skippy_receipt_can_digest(ggml_backend_t backend);
++
++// Queues the plan's digests on the backend, into `out` in `out_buffer`. False
++// when the device refuses the plan.
++bool skippy_receipt_run_digests(
++        ggml_backend_t backend, skippy_receipt_digest_plan & plan, ggml_backend_buffer_t out_buffer, void * out);
+ 
+ // Plans the digests of the capture's targets computed on `compute`, whose
+ // stored rows are rows `cells` of the cache tensors (stream * size + cell).
+diff --git a/src/skippy/receipts_readback.cpp b/src/skippy/receipts_readback.cpp
+index fba9999bb..14bfb4e2a 100644
+--- a/src/skippy/receipts_readback.cpp
++++ b/src/skippy/receipts_readback.cpp
+@@ -857,8 +857,7 @@ bool start_digests(skippy_receipt_capture & capture, ggml_backend_sched_t sched,
+             capture.targets.empty() || compute == nullptr) {
+         return false;
+     }
+-    skippy_receipt_digest_fn digest = skippy_receipt_digest_proc(compute);
+-    if (digest == nullptr) {
++    if (!skippy_receipt_can_digest(compute)) {
+         capture.digest_unsupported = true;
+         return false;
+     }
+@@ -902,8 +901,7 @@ bool start_digests(skippy_receipt_capture & capture, ggml_backend_sched_t sched,
+     // run its digests, and this one's plan is kept until the same is true.
+     skippy_receipt_digest_plan & plan = transfer->plans[s];
+     plan = std::move(planned);
+-    if (!digest(compute, plan.descs.data(), static_cast<int>(plan.descs.size() / 8), plan.cells.data(),
+-                static_cast<int>(plan.cells.size()), plan.bases.data(), staging)) {
++    if (!skippy_receipt_run_digests(compute, plan, staging_buffer, staging)) {
+         // the device refused a descriptor, which depends on the graph alone
+         capture.digest_refused = true;
+         return false;
+diff --git a/src/skippy/tests/receipt_digest.cpp b/src/skippy/tests/receipt_digest.cpp
+new file mode 100644
+index 000000000..951753500
+--- /dev/null
++++ b/src/skippy/tests/receipt_digest.cpp
+@@ -0,0 +1,257 @@
++// The receipt digests a device computes are the BLAKE3 hashes of the columns
++// the readback would report, for each layout and conversion. Exits with 77
++// when no device of this build can hash.
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml.h"
++
++#include "../receipts_internal.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++#define REQUIRE(condition) do { if (!(condition)) { \
++    std::fprintf(stderr, "receipt digest failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
++    std::exit(1); } } while (0)
++
++namespace {
++
++using bytes = std::vector<uint8_t>;
++
++constexpr uint64_t F16 = 1;
++constexpr uint64_t BF16 = 2;
++constexpr uint64_t CELLS = 1u << 8;
++constexpr uint64_t UNSIGNED_ZERO = 1u << 9;
++
++constexpr uint32_t IV[8] = {
++    0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au, 0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u};
++
++uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
++
++void compress(uint32_t cv[8], const uint32_t * block, uint32_t counter, uint32_t len, uint32_t flags) {
++    static constexpr int ORDER[16] = {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
++    static constexpr int LANES[8][4] = {{0, 4, 8, 12}, {1, 5, 9, 13}, {2, 6, 10, 14}, {3, 7, 11, 15},
++        {0, 5, 10, 15}, {1, 6, 11, 12}, {2, 7, 8, 13}, {3, 4, 9, 14}};
++    uint32_t v[16] = {cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
++        IV[0], IV[1], IV[2], IV[3], counter, 0, len, flags};
++    uint32_t m[16];
++    std::copy(block, block + 16, m);
++    for (int round = 0; round < 7; ++round) {
++        for (int i = 0; i < 8; ++i) {
++            uint32_t & a = v[LANES[i][0]];
++            uint32_t & b = v[LANES[i][1]];
++            uint32_t & c = v[LANES[i][2]];
++            uint32_t & d = v[LANES[i][3]];
++            a += b + m[2 * i];
++            d = rotr(d ^ a, 16);
++            c += d;
++            b = rotr(b ^ c, 12);
++            a += b + m[2 * i + 1];
++            d = rotr(d ^ a, 8);
++            c += d;
++            b = rotr(b ^ c, 7);
++        }
++        uint32_t next[16];
++        for (int i = 0; i < 16; ++i) {
++            next[i] = m[ORDER[i]];
++        }
++        std::copy(next, next + 16, m);
++    }
++    for (int i = 0; i < 8; ++i) {
++        cv[i] = v[i] ^ v[i + 8];
++    }
++}
++
++// The hash, or the chaining value when `root` is false, of chunks from `chunk` on.
++void blake3(const uint8_t * data, size_t n, uint32_t chunk, bool root, uint32_t out[8]) {
++    std::copy(IV, IV + 8, out);
++    if (n <= 1024) {
++        for (size_t at = 0; at == 0 || at < n; at += 64) {
++            uint32_t block[16] = {};
++            const size_t len = std::min<size_t>(64, n - at);
++            std::memcpy(block, data + at, len);
++            const bool last = at + 64 >= n;
++            compress(out, block, chunk, static_cast<uint32_t>(len), (at == 0 ? 1 : 0) | (last ? 2 : 0) | (last && root ? 8 : 0));
++        }
++        return;
++    }
++    size_t left = 1024;
++    while (left * 2 < n) {
++        left *= 2;
++    }
++    uint32_t block[16];
++    blake3(data, left, chunk, false, block);
++    blake3(data + left, n - left, chunk + static_cast<uint32_t>(left / 1024), false, block + 8);
++    compress(out, block, 0, 64, 4 | (root ? 8 : 0));
++}
++
++bytes hash(const bytes & message) {
++    uint32_t cv[8];
++    blake3(message.data(), message.size(), 0, true, cv);
++    bytes out(32);
++    std::memcpy(out.data(), cv, 32);
++    return out;
++}
++
++struct value {
++    size_t offset;
++    size_t seg_bytes;
++    size_t seg_stride;
++    size_t n_segs;
++    size_t col_stride;
++    size_t n_cols;
++    uint64_t flags;
++};
++
++bytes column(const bytes & memory, const value & v, size_t col) {
++    bytes out;
++    for (size_t s = 0; s < v.n_segs; ++s) {
++        const uint8_t * p = memory.data() + v.offset + col * v.col_stride + s * v.seg_stride;
++        const uint64_t conversion = v.flags & 0xff;
++        for (size_t at = 0; at < v.seg_bytes; at += conversion == 0 ? 4 : 2) {
++            uint32_t word = 0;
++            if (conversion == 0) {
++                std::memcpy(&word, p + at, 4);
++            } else {
++                uint16_t half = 0;
++                std::memcpy(&half, p + at, 2);
++                if (conversion == F16) {
++                    const float f = ggml_fp16_to_fp32(half);
++                    std::memcpy(&word, &f, 4);
++                } else {
++                    word = static_cast<uint32_t>(half) << 16;
++                }
++            }
++            if ((v.flags & UNSIGNED_ZERO) != 0 && word == 0x80000000u) {
++                word = 0;
++            }
++            const auto * b = reinterpret_cast<const uint8_t *>(&word);
++            out.insert(out.end(), b, b + 4);
++        }
++    }
++    return out;
++}
++
++int run(ggml_backend_t backend) {
++    constexpr size_t SIZE = 8u << 20;
++    constexpr size_t HALVES = 4u << 20;
++    std::mt19937 random(1);
++    bytes memory(SIZE);
++    for (size_t i = 0; i < HALVES; i += 4) {
++        // one word in eight is a negative zero
++        const uint32_t word = random() % 8 == 0 ? 0x80000000u : static_cast<uint32_t>(random());
++        std::memcpy(memory.data() + i, &word, 4);
++    }
++    for (size_t i = HALVES; i < SIZE; i += 2) {
++        // every half but the NaNs, whose payload a conversion may change
++        uint16_t half = static_cast<uint16_t>((i - HALVES) / 2);
++        if ((half & 0x7c00) == 0x7c00 && (half & 0x3ff) != 0) {
++            half &= 0xfc00;
++        }
++        std::memcpy(memory.data() + i, &half, 2);
++    }
++
++    ggml_init_params params = {4 * ggml_tensor_overhead(), nullptr, true};
++    ggml_context * ctx = ggml_init(params);
++    ggml_tensor * source = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, SIZE);
++    ggml_backend_buffer_t source_buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    REQUIRE(source_buffer != nullptr);
++    ggml_backend_tensor_set(source, memory.data(), 0, SIZE);
++
++    std::vector<value> values;
++    for (size_t len : {4, 60, 64, 68, 1020, 1024, 1028, 2048, 3072, 5124, 607744}) {
++        values.push_back({64, len, len, 1, len + 12, 3, 0});
++        values.push_back({4, len, len, 1, len, 2, UNSIGNED_ZERO});
++    }
++    values.push_back({0, 256, 1024, 8, 256, 4, 0});          // heads apart
++    values.push_back({128, 96, 100, 33, 8192, 5, UNSIGNED_ZERO});
++    values.push_back({0, 2560, 2560, 1, 2560, 6, CELLS});    // stored rows
++    values.push_back({HALVES, 131072, 131072, 1, 0, 1, F16});
++    values.push_back({HALVES, 131072, 131072, 1, 0, 1, BF16});
++    values.push_back({HALVES + 2, 1026, 1030, 7, 65538, 3, F16 | UNSIGNED_ZERO});
++    const std::vector<uint32_t> cells = {900, 3, 4, 5, 0, 77};
++
++    ggml_context * out_ctx = ggml_init(params);
++    size_t n_digests = 0;
++    for (const value & v : values) {
++        n_digests += v.n_cols;
++    }
++    const size_t stride = GGML_PAD(n_digests * 32, 256);
++    ggml_tensor * out = ggml_new_tensor_1d(out_ctx, GGML_TYPE_I8, static_cast<int64_t>(3 * stride));
++    ggml_backend_buffer_t out_buffer = ggml_backend_alloc_ctx_tensors(out_ctx, backend);
++    REQUIRE(out_buffer != nullptr);
++
++    // several calls under way at once, the first of them with fewer values
++    std::vector<skippy_receipt_digest_plan> plans(3);
++    std::vector<bytes> expected(3);
++    for (size_t call = 0; call < plans.size(); ++call) {
++        skippy_receipt_digest_plan & plan = plans[call];
++        plan.cells = cells;
++        const size_t n = call == 0 ? 3 : values.size();
++        for (size_t i = 0; i < n; ++i) {
++            const value & v = values[call == 1 ? n - 1 - i : i];
++            const uint64_t data = reinterpret_cast<uint64_t>(source->data) + v.offset;
++            const uint64_t desc[8] = {data, v.seg_bytes, v.seg_stride, v.n_segs, v.col_stride, v.n_cols, v.flags, 0};
++            plan.descs.insert(plan.descs.end(), desc, desc + 8);
++            plan.buffers.push_back(source_buffer);
++            for (size_t col = 0; col < v.n_cols; ++col) {
++                const bytes digest = hash(column(memory, v, (v.flags & CELLS) != 0 ? cells[col] : col));
++                expected[call].insert(expected[call].end(), digest.begin(), digest.end());
++            }
++        }
++        plan.bases.assign(2 * (n + 1), 0);
++        REQUIRE(skippy_receipt_run_digests(
++                backend, plan, out_buffer, static_cast<uint8_t *>(out->data) + call * stride));
++    }
++    ggml_backend_synchronize(backend);
++    size_t wrong = 0;
++    for (size_t call = 0; call < plans.size(); ++call) {
++        bytes got(expected[call].size());
++        ggml_backend_tensor_get(out, got.data(), call * stride, got.size());
++        for (size_t i = 0; i < got.size(); i += 32) {
++            if (std::memcmp(got.data() + i, expected[call].data() + i, 32) != 0) {
++                std::fprintf(stderr, "call %zu digest %zu differs\n", call, i / 32);
++                ++wrong;
++            }
++        }
++    }
++
++    // a value past the end of its buffer is refused
++    skippy_receipt_digest_plan past = plans[0];
++    past.descs[0] += SIZE - 64;
++    past.descs[1] = past.descs[2] = 4096;
++    REQUIRE(!skippy_receipt_run_digests(backend, past, out_buffer, out->data));
++
++    ggml_backend_buffer_free(source_buffer);
++    ggml_backend_buffer_free(out_buffer);
++    ggml_free(ctx);
++    ggml_free(out_ctx);
++    std::printf("%s: %zu wrong\n", ggml_backend_name(backend), wrong);
++    return wrong == 0 ? 0 : 1;
++}
++
++}  // namespace
++
++int main() {
++    ggml_backend_load_all();
++    int result = 77;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        ggml_backend_t backend = ggml_backend_dev_init(ggml_backend_dev_get(i), nullptr);
++        if (backend == nullptr) {
++            continue;
++        }
++        if (skippy_receipt_can_digest(backend)) {
++            const int failed = run(backend);
++            result = result == 1 ? 1 : failed;
++        }
++        ggml_backend_free(backend);
++    }
++    if (result == 77) {
++        std::puts("no device can hash receipts");
++    }
++    return result;
++}
+-- 
+2.53.0
+

@@ -1294,6 +1294,8 @@ This is the single list for all receipts documents.
    Vulkan node with Q4_K_M weights on an integrated GPU passed 2 of 16
    audits, because the integer-dot kernels round K-quant weights in a way
    that no profile models. Q8_0 weights passed there with 1% of margin.
+   Vulkan computes the digests on the device with
+   `ggml_backend_receipt_digest_buffers` (`receipt_digest.comp`).
    See [the measurement](RECEIPTS_MEASUREMENTS.md#vulkan-on-the-final-build).
    A stage on an unaudited backend issues no receipts, and a Mesh
    runtime on one does not advertise the `receipts` flag. An experimental
