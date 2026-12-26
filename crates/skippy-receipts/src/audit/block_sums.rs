@@ -1,6 +1,7 @@
-//! CUDA MMQ for weights with a minimum per 32 values (Q4_K, Q5_K).
+//! Kernels that apply a weight's minimum per 32 values (Q4_K, Q5_K) to a
+//! block sum of the activation: CUDA MMQ and Vulkan's integer-dot shaders.
 //!
-//! The kernel does not subtract the minimum from each weight. Per 32
+//! CUDA's kernel does not subtract the minimum from each weight. Per 32
 //! values it computes `A · d8 · Σ q·q8 + M · S`, with `q` the weight's
 //! quants, `q8` and `d8` the activation quantized as `quantize_mmq_q8_1`
 //! does, `S` the block sum that function stores as f16, and `A = d·scale`
@@ -14,15 +15,22 @@
 //! llama.cpp #31247 it was the sum of the unquantized activation; a
 //! receipt names its runtime, and a verifier of another one does not audit
 //! it, so only the current rule is kept.
+//!
+//! Vulkan's shaders compute the same expression with the steps of
+//! `quantize_q8_1.comp`: `d = amax / 127` and `q8 = round(x * (1 / d))`,
+//! where CUDA takes `1 / d = 127 / amax` first. The two orders differ in the
+//! last bit of `d`, which moves some quants and sums. The matrix shader rounds
+//! `A` and `M` to f16; the vector shader keeps them exact.
 
 use half::f16;
 
+use crate::activation_rounding::BlockSums;
 use crate::dequant::MinBlock;
 
 /// The kernel's output for one weight row, with the activation `x` and its
-/// MMQ quantization `xq`.
-pub(super) fn reference(blocks: &[MinBlock], x: &[f32], xq: &[f64], rounded: bool) -> f64 {
-    let round = |v: f64| kernel_scale(v, rounded);
+/// quantization `xq`.
+pub(super) fn reference(blocks: &[MinBlock], x: &[f32], xq: &[f64], sums: BlockSums) -> f64 {
+    let round = |v: f64| kernel_scale(v, sums);
     blocks
         .iter()
         .zip(x.chunks(32).zip(xq.chunks(32)))
@@ -33,21 +41,28 @@ pub(super) fn reference(blocks: &[MinBlock], x: &[f32], xq: &[f64], rounded: boo
                 .zip(xq)
                 .map(|(&q, &a)| f64::from(q) * a)
                 .sum();
-            round(block.scale) * dot - round(block.min) * stored_sum(x)
+            round(block.scale) * dot - round(block.min) * stored_sum(x, sums)
         })
         .sum()
 }
 
-/// The sum of one block of the activation as `quantize_mmq_q8_1` stores
-/// it: the block's scale times the sum of its quants, computed in f32 and
+/// The sum of one block of the activation as the kernel stores it: the block's scale times the sum of its quants, computed in f32 and
 /// kept as f16.
-fn stored_sum(x: &[f32]) -> f64 {
+fn stored_sum(x: &[f32], sums: BlockSums) -> f64 {
     let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     if amax == 0.0 {
         return 0.0;
     }
-    let d_inv = 127.0 / amax;
-    let d = 1.0 / d_inv;
+    let (d, d_inv) = match sums {
+        BlockSums::Mma | BlockSums::Dp4a => {
+            let d_inv = 127.0 / amax;
+            (1.0 / d_inv, d_inv)
+        }
+        BlockSums::VulkanMatrix | BlockSums::VulkanVector => {
+            let d = amax / 127.0;
+            (d, 1.0 / d)
+        }
+    };
     if !d_inv.is_finite() || d == 0.0 {
         return 0.0;
     }
@@ -61,18 +76,17 @@ fn stored_sum(x: &[f32]) -> f64 {
 /// The weight that value `i` of the quantized activation meets: its
 /// block's scale times its quant, less the block's minimum, because the
 /// stored sum moves with each quant of the activation too.
-pub(super) fn activation_weight(blocks: &[MinBlock], i: usize, rounded: bool) -> f64 {
+pub(super) fn activation_weight(blocks: &[MinBlock], i: usize, sums: BlockSums) -> f64 {
     let block = &blocks[i / 32];
-    kernel_scale(block.scale, rounded) * f64::from(block.quants[i % 32])
-        - kernel_scale(block.min, rounded)
+    kernel_scale(block.scale, sums) * f64::from(block.quants[i % 32])
+        - kernel_scale(block.min, sums)
 }
 
 /// A weight scale or minimum as the kernel holds it.
-fn kernel_scale(v: f64, rounded: bool) -> f64 {
-    if rounded {
-        f16::from_f64(v).to_f64()
-    } else {
-        v
+fn kernel_scale(v: f64, sums: BlockSums) -> f64 {
+    match sums {
+        BlockSums::Mma | BlockSums::VulkanMatrix => f16::from_f64(v).to_f64(),
+        BlockSums::Dp4a | BlockSums::VulkanVector => v,
     }
 }
 
@@ -100,15 +114,15 @@ mod tests {
         let d_inv = 127.0f32;
         let quants = 127 + 31 * (0.3f32 * d_inv).round() as i32;
         let sum = f64::from(f16::from_f32((1.0 / d_inv) * quants as f32).to_f32());
-        assert_eq!(stored_sum(&x), sum);
+        assert_eq!(stored_sum(&x, BlockSums::Mma), sum);
         let expected = 0.5 * 2.0 * xq.iter().sum::<f64>() - 0.25 * sum;
-        let got = reference(std::slice::from_ref(&block), &x, &xq, true);
+        let got = reference(std::slice::from_ref(&block), &x, &xq, BlockSums::Mma);
         assert!((got - expected).abs() < 1e-12, "{got} {expected}");
         // it is not the sum of the unquantized activation
         let unquantized = f64::from(f16::from_f32(x.iter().sum::<f32>()).to_f32());
         assert_ne!(sum, unquantized);
         // a block of zeros has a zero sum, not a quotient by zero
-        assert_eq!(stored_sum(&[0.0; 32]), 0.0);
+        assert_eq!(stored_sum(&[0.0; 32], BlockSums::Mma), 0.0);
     }
 
     #[test]
@@ -119,7 +133,10 @@ mod tests {
             quants: [2; 32],
         };
         let blocks = std::slice::from_ref(&block);
-        assert_eq!(activation_weight(blocks, 3, true), 0.5 * 2.0 - 0.25);
+        assert_eq!(
+            activation_weight(blocks, 3, BlockSums::Mma),
+            0.5 * 2.0 - 0.25
+        );
     }
 
     #[test]
@@ -133,9 +150,52 @@ mod tests {
         let xq = quantized(&x);
         let unscaled: f64 = xq.iter().sum();
         assert_eq!(
-            reference(std::slice::from_ref(&block), &x, &xq, true),
+            reference(std::slice::from_ref(&block), &x, &xq, BlockSums::Mma),
             unscaled
         );
-        assert!(reference(std::slice::from_ref(&block), &x, &xq, false) > unscaled);
+        assert!(reference(std::slice::from_ref(&block), &x, &xq, BlockSums::Dp4a) > unscaled);
+    }
+
+    #[test]
+    fn vulkan_applies_the_minimum_to_the_sum_its_shader_stores() {
+        let block = MinBlock {
+            scale: 1.0 + 1.0 / 4096.0,
+            min: 0.25 + 1.0 / 16384.0,
+            quants: [2; 32],
+        };
+        // a block whose scale depends on the order of the two divisions
+        let amax = (1..1000)
+            .map(|i| i as f32 / 7.0)
+            .find(|amax| amax / 127.0 != 1.0 / (127.0 / amax))
+            .unwrap();
+        let mut x = [0.3f32 * amax; 32];
+        x[0] = amax;
+        let d = amax / 127.0;
+        let quants = 127 + 31 * (x[1] * (1.0 / d)).round() as i32;
+        let sum = f64::from(f16::from_f32(d * quants as f32).to_f32());
+        assert_eq!(stored_sum(&x, BlockSums::VulkanVector), sum);
+        let xq = Profile::VulkanQ8Sums.apply(&x);
+        assert_eq!(xq, Profile::CpuQ8.apply(&x));
+        let expected = block.scale * 2.0 * xq.iter().sum::<f64>() - block.min * sum;
+        let got = reference(
+            std::slice::from_ref(&block),
+            &x,
+            &xq,
+            BlockSums::VulkanVector,
+        );
+        assert!((got - expected).abs() < 1e-9, "{got} {expected}");
+        // the matrix shader holds both scales as f16
+        let rounded = reference(
+            std::slice::from_ref(&block),
+            &x,
+            &xq,
+            BlockSums::VulkanMatrix,
+        );
+        let expected = 2.0 * xq.iter().sum::<f64>() - 0.25 * sum;
+        assert!((rounded - expected).abs() < 1e-9, "{rounded} {expected}");
+        // the profile without the stored sum meets each weight in full
+        let without: f64 = xq.iter().map(|a| (block.scale * 2.0 - block.min) * a).sum();
+        assert_ne!(got, without);
+        assert_eq!(stored_sum(&[0.0; 32], BlockSums::VulkanVector), 0.0);
     }
 }

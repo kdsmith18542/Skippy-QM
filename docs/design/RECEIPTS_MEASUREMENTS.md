@@ -321,6 +321,36 @@ the NVIDIA Vulkan driver.
   weights, more margin for Q8_0 weights on integrated GPUs, and a prefill
   cost inside the serving budget.
 
+### Vulkan integer-dot profile
+
+Measured on 2026-12-26 on a software Vulkan driver, not on a GPU: VROOOM on
+an x86-64 CPU (subgroup size 4, `fp16`, integer dot products, no cooperative
+matrices). The model was a 6-layer Qwen3-shaped GGUF with random weights,
+split over two stages, context 1,024, at most 12 generated tokens. Set
+`SKIPPY_EXPERIMENTAL_VULKAN_RECEIPTS=1` for both stages and the auditor.
+
+`quantize_q8_1.comp` rounds an activation as `cpu_q8_0` does. For Q4_K and
+Q5_K weights the shaders then apply the minimum to a sum per 32 values, which
+`quantize_q8_1.comp` stores as f16. `cpu_q8_0` has no such sum. The matrix
+shader (`mul_mmq.comp`, prefill) also rounds the weight scales to f16, and the
+vector shader (`mul_mat_vecq.comp`, decode) does not, so each has a profile.
+
+| Node | Claimed | Profiles | Audits that passed | Failing Q4_K and Q5_K columns | Worst column error |
+|---|---|---|---|---|---|
+| Q4_K_M or Q5_K_M, honest | The same file | `cpu_q8_0` | 0 of 6 | 139 of 568 | 2.3e-3 |
+| Q4_K_M, honest | The same file | Vulkan sums | 4 of 4 | 0 of 390 | 9.6e-4 |
+| Q5_K_M, honest | The same file | Vulkan sums | 4 of 4 | 0 of 378 | 6.9e-4 |
+| Q4_K_M | Q5_K_M | Vulkan sums | 0 of 1 | 104 of 104 | 1.3e-1 |
+| Q5_K_M | Q4_K_M | Vulkan sums | 0 of 1 | 102 of 102 | 1.2e-1 |
+| Q4_K_M | Q4_K_M with 3% noise in one matrix per layer | Vulkan sums | 0 of 1 | 15 of 94 | 1.3e-1 |
+
+- In the 8 honest audits, the worst column of 178 of 198 matrices was under
+  1e-5. The other 20 matrices reached up to 9.6e-4, against a limit of 1e-3.
+  A likely cause is an activation that rounds to the neighbouring step, which
+  the audit repairs only past the limit. This was not traced.
+- Not measured: a GPU, a trained model, routed experts, cooperative-matrix
+  integer kernels, and the serving cost.
+
 ### Metal, 2026-11-11
 
 Measured on an Apple M6 with 24 GB, macOS 27. Two-stage Qwen3-4B split

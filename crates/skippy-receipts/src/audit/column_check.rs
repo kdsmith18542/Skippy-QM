@@ -43,11 +43,11 @@ impl CheckedRows<'_> {
     /// which `p` rounds to `xq`.
     fn references(&self, p: Profile, x: &[f32], xq: &[f64]) -> Vec<(usize, f64)> {
         match p.block_sums() {
-            Some(rounded) => self
+            Some(sums) => self
                 .rows
                 .iter()
                 .zip(&self.blocks)
-                .map(|(&(r, _), blocks)| (r, block_sums::reference(blocks, x, xq, rounded)))
+                .map(|(&(r, _), blocks)| (r, block_sums::reference(blocks, x, xq, sums)))
                 .collect(),
             None => self
                 .rows_for(p)
@@ -61,7 +61,7 @@ impl CheckedRows<'_> {
     /// `k`-th checked row.
     fn weight(&self, p: Profile, k: usize, i: usize) -> f64 {
         match p.block_sums() {
-            Some(rounded) => block_sums::activation_weight(self.blocks[k], i, rounded),
+            Some(sums) => block_sums::activation_weight(self.blocks[k], i, sums),
             None => self.rows_for(p)[k].1[i],
         }
     }

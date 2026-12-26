@@ -1071,8 +1071,8 @@ The weight types with rounding profiles are f32, q8_0, q4_0, q5_0,
 iq4_nl, iq4_xs and the K-quants q2_K to q6_K on the CPU, CUDA and Metal,
 the same except q2_K on ROCm, f16 and bf16 on the CPU and Metal, and q4_1
 and q5_1 on Metal. The backend families with profiles are the CPU, CUDA,
-ROCm and Metal. Vulkan has no profiles. A stage on a backend without
-profiles issues no receipts, and a receipt that names one is not audited.
+ROCm and Metal. Vulkan has experimental profiles that are off by default.
+A stage on a backend without profiles issues no receipts, and a receipt that names one is not audited.
 On ROCm, the recorder asks `ggml-hip` for `GGML_PREC_F32` on matrix
 products so hipBLAS fallbacks (such as q6_K at batch > 256 on RDNA3/3.5)
 accumulate in f32 (`raw`) while MMVQ and MMQ stay unchanged, and for
@@ -1294,9 +1294,11 @@ This is the single list for all receipts documents.
    that no profile models. Q8_0 weights passed there with 1% of margin.
    See [the measurement](RECEIPTS_MEASUREMENTS.md#vulkan-on-the-final-build).
    A stage on an unaudited backend issues no receipts, and a Mesh
-   runtime on one does not advertise the `receipts` flag. Vulkan needs a
-   profile for the integer-dot kernels on K-quants, and more margin for
-   Q8_0 on integrated GPUs, before it can come back. DSA models have no
+   runtime on one does not advertise the `receipts` flag. An experimental
+   profile for the integer-dot kernels on K-quants is off by default
+   ([the measurement](RECEIPTS_MEASUREMENTS.md#vulkan-integer-dot-profile)).
+   Vulkan needs that profile measured on GPUs, and more margin for Q8_0 on
+   integrated GPUs, before it can come back. DSA models have no
    opening design. Draft-model speculation is not tested.
 8. **Turns without a receipt.** A stage with a quantized KV cache (q8_0
    or q4_0) gives no receipt. An honest stage with a q8_0 cache failed the

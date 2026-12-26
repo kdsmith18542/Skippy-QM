@@ -22,6 +22,22 @@ pub(crate) enum WeightRounding {
     MetalF16,
 }
 
+/// How a kernel that applies a weight's minimum to a block sum of the
+/// quantized activation computes that sum and holds the weight's scales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockSums {
+    /// CUDA's MMA kernels: `quantize_mmq_q8_1` sums, weight scales as f16.
+    Mma,
+    /// CUDA's dp4a kernels: `quantize_mmq_q8_1` sums, exact weight scales.
+    Dp4a,
+    /// Vulkan's `mul_mmq.comp`: `quantize_q8_1.comp` sums, weight scales as
+    /// f16.
+    VulkanMatrix,
+    /// Vulkan's `mul_mat_vecq.comp`: `quantize_q8_1.comp` sums, exact weight
+    /// scales.
+    VulkanVector,
+}
+
 /// How a backend rounds the f32 activation before it meets the weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
@@ -67,6 +83,15 @@ pub enum Profile {
     /// the value of largest magnitude, q = min(127, round_even(x·-127/max)),
     /// d = -max/127 stored as f32.
     CpuQ8K,
+    /// Vulkan `quantize_q8_1.comp` for Q4_K and Q5_K: [`Self::CpuQ8`], with
+    /// the minimum applied to the block sum the shader stores per 32 values
+    /// (the block's scale times the sum of its quants, as f16), and the
+    /// weight's scale and minimum rounded to f16 (`mul_mmq.comp`, for
+    /// prefill).
+    VulkanQ8Sums,
+    /// [`Self::VulkanQ8Sums`] with exact weight scales
+    /// (`mul_mat_vecq.comp`, for decode).
+    VulkanQ8SumsVector,
 }
 
 impl Profile {
@@ -88,15 +113,19 @@ impl Profile {
             Self::Q8Mul64F32 => "q8_64_mul_d",
             Self::CpuQ8 => "cpu_q8_0",
             Self::CpuQ8K => "cpu_q8_K",
+            Self::VulkanQ8Sums => "vulkan_q8_1_sums",
+            Self::VulkanQ8SumsVector => "vulkan_q8_1_sums_vector",
         }
     }
 
     /// For the profiles that apply a weight's minimum to block sums of the
-    /// activation: whether the weight's scales are rounded to f16.
-    pub(crate) fn block_sums(self) -> Option<bool> {
+    /// activation: how their kernel computes them.
+    pub(crate) fn block_sums(self) -> Option<BlockSums> {
         match self {
-            Self::Q8MulHalfSums => Some(true),
-            Self::Q8MulHalfSumsDp4a => Some(false),
+            Self::Q8MulHalfSums => Some(BlockSums::Mma),
+            Self::Q8MulHalfSumsDp4a => Some(BlockSums::Dp4a),
+            Self::VulkanQ8Sums => Some(BlockSums::VulkanMatrix),
+            Self::VulkanQ8SumsVector => Some(BlockSums::VulkanVector),
             _ => None,
         }
     }
@@ -129,6 +158,8 @@ impl Profile {
             // the MMQ kernels with block sums quantize the activation as
             // the ones without
             Self::Q8MulHalfSums | Self::Q8MulHalfSumsDp4a => Self::Q8MulHalf.apply(x),
+            // the shader rounds the activation as the CPU does
+            Self::VulkanQ8Sums | Self::VulkanQ8SumsVector => Self::CpuQ8.apply(x),
             Self::Q8MulF32 => quantize_mul_blocks(x, 32),
             Self::Q8Mul64F32 => quantize_mul_blocks(x, 64),
             Self::CpuQ8K => quantize_q8_k(x),

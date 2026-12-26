@@ -9,12 +9,14 @@ use crate::activation_rounding::Profile;
 
 /// The backends with measured rounding profiles.
 ///
-/// Vulkan has none: its integer-dot kernels round K-quant weights in a way
-/// no profile models, so an honest node with Q4_K_M weights on an integrated
-/// GPU passed 2 of 16 audits, and Q8_0 weights there passed with 1% of
-/// margin (RECEIPTS_MEASUREMENTS.md, "Vulkan on the final build"). A stage
-/// on a backend without a family issues no receipts, and a receipt that
-/// names one is not audited (`coverage`).
+/// Vulkan counts only with [`EXPERIMENTAL_VULKAN_ENV`] set, on the node and
+/// on the auditor. Its profiles model the integer-dot shaders and were
+/// measured on a software driver alone (RECEIPTS_MEASUREMENTS.md, "Vulkan
+/// integer-dot profile"). Without them, an honest node with Q4_K_M weights
+/// on an integrated GPU passed 2 of 16 audits, and Q8_0 weights there passed
+/// with 1% of margin ("Vulkan on the final build"). A stage on a backend
+/// without a family issues no receipts, and a receipt that names one is not
+/// audited (`coverage`).
 ///
 /// ROCm compiles llama.cpp's `ggml-cuda` kernels with HIP: MMVQ
 /// (`Q8DivHalf`) for decode, MMQ (`Q8Mul*`) for prefill (with MMA `Q8_0`
@@ -29,12 +31,22 @@ pub enum BackendFamily {
     Cuda,
     Rocm,
     Metal,
+    Vulkan,
 }
+
+/// The variable that, set to `1`, turns on the experimental Vulkan profiles.
+pub const EXPERIMENTAL_VULKAN_ENV: &str = "SKIPPY_EXPERIMENTAL_VULKAN_RECEIPTS";
 
 impl BackendFamily {
     /// The family of a receipt's backend name, such as `CPU`, `CUDA0`,
     /// `ROCm0`, or `MTL0`.
     pub fn of(backend: &str) -> Option<Self> {
+        let vulkan = std::env::var_os(EXPERIMENTAL_VULKAN_ENV).is_some_and(|v| v == "1");
+        Self::named(backend, vulkan)
+    }
+
+    /// [`Self::of`], with Vulkan named only when `vulkan` is set.
+    fn named(backend: &str, vulkan: bool) -> Option<Self> {
         if backend.eq_ignore_ascii_case("cpu") {
             Some(Self::Cpu)
         } else if backend.starts_with("CUDA") {
@@ -43,6 +55,8 @@ impl BackendFamily {
             Some(Self::Rocm)
         } else if backend.starts_with("MTL") || backend.eq_ignore_ascii_case("metal") {
             Some(Self::Metal)
+        } else if vulkan && backend.starts_with("Vulkan") {
+            Some(Self::Vulkan)
         } else {
             None
         }
@@ -87,6 +101,15 @@ impl BackendFamily {
 /// a profile of the activation alone cannot reproduce
 /// (RECEIPTS_MEASUREMENTS.md, "Detection"). Metal dequantizes them without
 /// quantizing the activation, so Metal covers them too.
+///
+/// Vulkan picks its kernel by device and batch size: the f32 shaders
+/// (`Raw`), f16 weights and activations on cooperative matrices (which
+/// `MetalF16` models), or integer dot products on activations that
+/// `quantize_q8_1.comp` rounds (`CpuQ8`). For the weights with a minimum,
+/// the integer-dot shaders are `mul_mmq.comp` for prefill (`VulkanQ8Sums`)
+/// and `mul_mat_vecq.comp` for decode (`VulkanQ8SumsVector`). Only the types
+/// of Q8_0, Q4_K_M and Q5_K_M files have an entry, because no other type was
+/// measured.
 pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static [Profile]> {
     use crate::ggml_types::{
         GGML_BF16, GGML_F16, GGML_F32, GGML_IQ4_NL, GGML_IQ4_XS, GGML_Q2_K, GGML_Q3_K, GGML_Q4_0,
@@ -95,9 +118,13 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
     use Profile::{
         Bf16, CpuQ8, CpuQ8K, F16, MetalF16, MetalF16Raw, MetalMmaRaw, MetalTf32Rtz, Q8DivHalf,
         Q8Mul64F32, Q8MulF32, Q8MulHalf, Q8MulHalfSums, Q8MulHalfSumsDp4a, Raw, Tf32Rtz,
+        VulkanQ8Sums, VulkanQ8SumsVector,
     };
     let profiles: &'static [Profile] = match (family, weight_type) {
-        (BackendFamily::Cpu | BackendFamily::Cuda | BackendFamily::Rocm, GGML_F32)
+        (
+            BackendFamily::Cpu | BackendFamily::Cuda | BackendFamily::Rocm | BackendFamily::Vulkan,
+            GGML_F32,
+        )
         | (BackendFamily::Cpu, GGML_F16) => &[Raw],
         (BackendFamily::Cpu, GGML_BF16) => &[Bf16],
         (BackendFamily::Cpu, GGML_Q8_0 | GGML_Q4_0 | GGML_Q5_0 | GGML_IQ4_NL) => &[CpuQ8],
@@ -132,6 +159,10 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
         (BackendFamily::Metal, GGML_Q4_0 | GGML_Q4_1) => {
             &[Raw, MetalMmaRaw, MetalTf32Rtz, MetalF16, MetalF16Raw]
         }
+        (BackendFamily::Vulkan, GGML_Q8_0 | GGML_Q6_K) => &[Raw, MetalF16, CpuQ8],
+        (BackendFamily::Vulkan, GGML_Q4_K | GGML_Q5_K) => {
+            &[Raw, MetalF16, CpuQ8, VulkanQ8Sums, VulkanQ8SumsVector]
+        }
         _ => return None,
     };
     Some(profiles)
@@ -143,11 +174,11 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
 /// Head checks compare opened logits against linear products `W · x` using
 /// the exact reference dequantization of `W`, so they cannot model kernels
 /// that transform `W` on small batches: CUDA `block_sums` MMQ (`Q4_K`,
-/// `Q5_K`) and Metal `mul_mv_mma_gen` (`Q4_0`, `Q4_1`, which divide `xb->d`
+/// `Q5_K`), the same weights on Vulkan, and Metal `mul_mv_mma_gen` (`Q4_0`, `Q4_1`, which divide `xb->d`
 /// by `16.h` in half precision for batches of 2..16 or 3..16).
 pub fn head_profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static [Profile]> {
     use crate::ggml_types::{GGML_BF16, GGML_F16, GGML_Q4_0, GGML_Q4_1};
-    use Profile::{Bf16, F16, Raw, Tf32Rtz};
+    use Profile::{Bf16, CpuQ8, F16, Raw, Tf32Rtz};
     let profiles = profiles_for(family, weight_type)?;
     if profiles.iter().any(|p| p.block_sums().is_some()) {
         return None;
@@ -157,6 +188,7 @@ pub fn head_profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'st
         (BackendFamily::Metal, GGML_F16) => Some(&[Raw, Tf32Rtz, F16]),
         (BackendFamily::Metal, GGML_BF16) => Some(&[Raw, Tf32Rtz, Bf16]),
         (BackendFamily::Metal, _) => Some(&[Raw]),
+        (BackendFamily::Vulkan, _) => Some(&[Raw, F16, CpuQ8]),
         _ => Some(profiles),
     }
 }
@@ -206,8 +238,8 @@ mod tests {
         assert_eq!(BackendFamily::of("CPU"), Some(BackendFamily::Cpu));
         assert_eq!(BackendFamily::of("CUDA0"), Some(BackendFamily::Cuda));
         assert_eq!(BackendFamily::of("ROCm0"), Some(BackendFamily::Rocm));
-        // a backend without measured profiles has no family: Vulkan's kernels
-        // round in ways no profile models
+        // a backend without qualified profiles has no family: Vulkan's are
+        // experimental
         for unprofiled in ["Vulkan0", "Vulkan1", ""] {
             assert_eq!(BackendFamily::of(unprofiled), None, "{unprofiled}");
             assert!(BackendFamily::checked(unprofiled).is_err());
@@ -297,6 +329,49 @@ mod tests {
             head_profiles_for(BackendFamily::Metal, GGML_Q8_0),
             Some(&[Profile::Raw][..])
         );
+    }
+
+    #[test]
+    fn vulkan_has_a_family_only_when_asked_for() {
+        assert_eq!(BackendFamily::named("Vulkan0", false), None);
+        assert_eq!(
+            BackendFamily::named("Vulkan0", true),
+            Some(BackendFamily::Vulkan)
+        );
+        for backend in ["CPU", "CUDA0", "ROCm0", "MTL0", "", "CPU+Vulkan0"] {
+            assert_eq!(
+                BackendFamily::named(backend, true),
+                BackendFamily::named(backend, false),
+                "{backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn vulkan_profiles_cover_the_measured_weight_types() {
+        for t in [GGML_Q4_K, GGML_Q5_K] {
+            let profiles = profiles_for(BackendFamily::Vulkan, t).unwrap();
+            assert!(profiles.contains(&Profile::VulkanQ8Sums));
+            assert!(profiles.contains(&Profile::VulkanQ8SumsVector));
+            assert!(unprofiled_head(BackendFamily::Vulkan, "output.weight", t).is_some());
+        }
+        for t in [GGML_Q8_0, GGML_Q6_K] {
+            let profiles = profiles_for(BackendFamily::Vulkan, t).unwrap();
+            assert!(profiles.contains(&Profile::CpuQ8));
+            assert!(!profiles.contains(&Profile::VulkanQ8Sums));
+            assert_eq!(
+                head_profiles_for(BackendFamily::Vulkan, t),
+                Some(&[Profile::Raw, Profile::F16, Profile::CpuQ8][..])
+            );
+        }
+        // the norms of every file are f32
+        assert_eq!(
+            profiles_for(BackendFamily::Vulkan, GGML_F32),
+            Some(&[Profile::Raw][..])
+        );
+        for t in [GGML_F16, GGML_BF16, GGML_Q4_0, GGML_Q4_1, GGML_Q2_K] {
+            assert_eq!(profiles_for(BackendFamily::Vulkan, t), None);
+        }
     }
 
     /// CUDA and ROCm sum f16 products in half precision and run BLAS with a
