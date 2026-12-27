@@ -55,6 +55,9 @@ toml = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 skippy-api = { path = "../skippy-api", version = "0.80.18", default-features = false, features = ["onnx-coreml"] }
 

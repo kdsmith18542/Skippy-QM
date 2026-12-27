@@ -1,11 +1,12 @@
 //! GPU inventory and NVIDIA probe parsing.
 
+use crate::VulkanProbe;
 use crate::platform::{command_output, gpu_labels, looks_like_display_controller};
 use skippy_native_runtime::HostGpuProfile;
 use skippy_native_runtime::host::HostGpuProbe;
 use std::collections::BTreeMap;
-pub(crate) fn detect_gpus() -> Vec<HostGpuProfile> {
-    merge_nvidia_and_fallback_gpus(detect_nvidia_gpu_profiles(), fallback_gpu_profiles())
+pub(crate) fn detect_gpus(probe: VulkanProbe) -> Vec<HostGpuProfile> {
+    merge_nvidia_and_fallback_gpus(detect_nvidia_gpu_profiles(), fallback_gpu_profiles(probe))
 }
 
 pub(crate) fn merge_nvidia_and_fallback_gpus(
@@ -21,8 +22,8 @@ pub(crate) fn merge_nvidia_and_fallback_gpus(
     nvidia_gpus
 }
 
-pub(crate) fn fallback_gpu_profiles() -> Vec<HostGpuProfile> {
-    gpu_labels()
+pub(crate) fn fallback_gpu_profiles(probe: VulkanProbe) -> Vec<HostGpuProfile> {
+    gpu_labels(probe)
         .into_iter()
         .map(fallback_gpu_profile_from_label)
         .collect()

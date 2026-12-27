@@ -6,7 +6,7 @@ use skippy_native_runtime::{
     runtime_release_version,
 };
 use skippy_protocol::STAGE_PROTOCOL_GENERATION;
-use skippy_runtime_install::{current_skippy_abi_version, host_runtime_profile};
+use skippy_runtime_install::{current_skippy_abi_version, host_runtime_profile_for};
 
 use super::{ExecutionError, ExecutionErrorKind};
 
@@ -180,7 +180,10 @@ impl RuntimeBundle {
         let abi = current_skippy_abi_version();
         let plan = skippy_runtime_install::startup::select_local_native_runtime_plan(
             std::slice::from_ref(&artifact),
-            &host_runtime_profile(),
+            &host_runtime_profile_for(&RuntimeSelection::Backend {
+                kind: artifact.manifest.runtime.backend.kind.clone(),
+                cuda_toolkit_major: None,
+            }),
             release,
             Some(&abi),
             &RuntimeSelection::Id(artifact.native_runtime_id.clone()),

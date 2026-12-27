@@ -5936,6 +5936,7 @@ dependencies = [
  "clap",
  "dirs 7.0.0",
  "hex",
+ "libc",
  "reqwest 0.13.5",
  "serde",
  "serde_json",

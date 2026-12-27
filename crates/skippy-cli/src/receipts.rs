@@ -239,8 +239,8 @@ pub async fn recheck(args: RecheckReceiptArgs) -> Result<()> {
 
 /// The exit code a failed command names when it is a receipt audit that did
 /// not pass: 1 failed, 2 not audited, 3 the node did not answer.
-pub fn audit_exit_code(error: &anyhow::Error) -> Option<std::process::ExitCode> {
-    skippy_commands::receipts::exit_code(error).map(std::process::ExitCode::from)
+pub fn audit_exit_code(error: &anyhow::Error) -> Option<u8> {
+    skippy_commands::receipts::exit_code(error)
 }
 
 #[cfg(test)]

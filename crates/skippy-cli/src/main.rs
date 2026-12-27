@@ -17,6 +17,7 @@ mod onnx;
 #[cfg(not(feature = "onnx"))]
 #[path = "onnx_disabled.rs"]
 mod onnx;
+mod process_end;
 mod receipts;
 mod residency;
 mod runtime;
@@ -36,6 +37,8 @@ use std::sync::Arc;
 /// overflows when model preparation needs deeply nested native calls.
 const APPLICATION_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+const EXIT_FAILURE: u8 = 1;
+
 fn main() -> std::process::ExitCode {
     let startup_warnings = prepare_model_download_directories();
     let cli = match parse_cli() {
@@ -53,9 +56,11 @@ fn main() -> std::process::ExitCode {
         .stack_size(APPLICATION_STACK_SIZE)
         .spawn(move || run_application(cli, startup_warnings));
     match application {
-        Ok(handle) => handle
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Ok(handle) => process_end::end_process(
+            handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        ),
         Err(error) => {
             let _ = skippy_commands::console::failure(&error.into());
             std::process::ExitCode::FAILURE
@@ -63,7 +68,8 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run_application(cli: Cli, startup_warnings: Vec<String>) -> std::process::ExitCode {
+/// Runs the command and returns the exit code of the process.
+fn run_application(cli: Cli, startup_warnings: Vec<String>) -> u8 {
     let native_logs = Arc::new(native_logging::NativeDiagnostics::new(cli.debug));
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -72,18 +78,18 @@ fn run_application(cli: Cli, startup_warnings: Vec<String>) -> std::process::Exi
         Ok(runtime) => runtime,
         Err(error) => {
             let _ = skippy_commands::console::failure(&error.into());
-            return std::process::ExitCode::FAILURE;
+            return EXIT_FAILURE;
         }
     };
     let result = runtime.block_on(run_main(cli, startup_warnings, native_logs.clone()));
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
     match result {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(error) => {
             native_logs.flush_on_error();
             let _ = skippy_commands::console::failure(&error);
             // a receipt audit that did not pass names its own exit code
-            receipts::audit_exit_code(&error).unwrap_or(std::process::ExitCode::FAILURE)
+            receipts::audit_exit_code(&error).unwrap_or(EXIT_FAILURE)
         }
     }
 }

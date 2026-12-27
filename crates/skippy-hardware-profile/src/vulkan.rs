@@ -10,6 +10,9 @@ mod deadline;
 mod loader;
 
 use std::ffi::{OsStr, OsString};
+use std::io;
+use std::process::{Command, Output};
+use std::sync::{Mutex, PoisonError};
 
 /// What `SKIPPY_VULKAN_AVAILABLE` declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,15 +50,49 @@ pub(super) fn available(api_version_declared: bool) -> bool {
     decide(
         Declared::parse(declared.as_deref()),
         api_version_declared,
-        || {
-            crate::probe::output(std::process::Command::new("vulkaninfo").arg("--summary"))
-                .is_ok_and(|output| {
-                    output.status.success() && str::from_utf8(&output.stdout).is_ok()
-                })
-        },
+        || summary().is_some(),
         || program_on_path("vulkaninfo", &search_path(std::env::var_os("PATH"))),
         loader_has_gpu,
     )
+}
+
+/// What `vulkaninfo --summary` prints, or `None` when it does not succeed.
+///
+/// It starts every Vulkan driver, which can stall a desktop drawn by the same
+/// GPU, so a run that ended answers for the rest of the process.
+pub(super) fn summary() -> Option<String> {
+    static SUMMARY: Summary = Summary::new();
+    SUMMARY.get(|| crate::probe::output(Command::new("vulkaninfo").arg("--summary")))
+}
+
+/// The answer of the first run that ended. A run that did not start, timed
+/// out or was cancelled says nothing, so the next caller runs it again.
+struct Summary(Mutex<Option<Option<String>>>);
+
+impl Summary {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn get(&self, run: impl FnOnce() -> io::Result<Output>) -> Option<String> {
+        let known = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(answer) = known {
+            return answer;
+        }
+        // Not under the lock: another survey must stay cancellable meanwhile.
+        let output = run().ok()?;
+        let answer = output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).ok())
+            .flatten();
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer.clone());
+        answer
+    }
 }
 
 /// Declared by the environment, else by `vulkaninfo`, else by the `loader`.
@@ -114,6 +151,35 @@ mod tests {
 
     fn unasked() -> bool {
         panic!("asked although an earlier answer decided")
+    }
+
+    #[cfg(unix)]
+    fn ended(code: i32, stdout: &str) -> io::Result<Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vulkaninfo_that_ended_is_not_run_again() {
+        for (code, answer) in [(0, Some("deviceName = GPU".to_string())), (1, None)] {
+            let summary = Summary::new();
+            assert_eq!(summary.get(|| ended(code, "deviceName = GPU")), answer);
+            assert_eq!(summary.get(|| panic!("ran vulkaninfo again")), answer);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vulkaninfo_that_did_not_end_is_run_again() {
+        let summary = Summary::new();
+        let stopped = || Err(io::Error::from(io::ErrorKind::Interrupted));
+        assert_eq!(summary.get(stopped), None);
+        assert_eq!(summary.get(|| ended(0, "ok")).as_deref(), Some("ok"));
     }
 
     #[test]
