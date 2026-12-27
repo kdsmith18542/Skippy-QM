@@ -1,16 +1,27 @@
 name: QuiltMesh release
-# Builds the Linux bundles QuiltMesh pins by SHA-256. A qm-v* tag makes a draft
-# release; publishing it is a manual step. The builds run on Ubuntu 22.04, whose
-# glibc 2.35 is then the oldest a user can have (Ubuntu 22.04, Debian 12).
+# Builds the Linux and Windows bundles QuiltMesh pins by SHA-256. A qm-v* tag
+# makes a draft release; publishing it is a manual step. Linux builds run on
+# Ubuntu 22.04, whose glibc 2.35 is then the oldest a user can have (Ubuntu
+# 22.04, Debian 12). workflow_dispatch builds chosen bundles without a release.
 on:
   push:
     tags: ['qm-v*']
+  workflow_dispatch:
+    inputs:
+      windows_only:
+        description: Build only the Windows bundles
+        type: boolean
+        default: true
+      release_tag:
+        description: Tag name used in the Windows bundle file names
+        type: string
+        required: true
 permissions:
   contents: read
 jobs:
   build:
     name: Linux x86_64 ${{ matrix.variant }}
-    if: github.repository_owner == 'kdsmith18542'
+    if: github.repository_owner == 'kdsmith18542' && github.event.inputs.windows_only != 'true'
     runs-on: ubuntu-24.04
     container: ${{ matrix.image }}
     timeout-minutes: 300
@@ -82,6 +93,67 @@ jobs:
           name: ${{ matrix.variant }}
           path: dist/*
           if-no-files-found: error
+  build-windows:
+    name: Windows x86_64 ${{ matrix.variant }}
+    if: github.repository_owner == 'kdsmith18542'
+    runs-on: windows-2022
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cpu
+          - variant: vulkan
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
+      SKIPPY_NATIVE_RUNTIME_ARCHIVE: '0'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: '1.59.0'
+      - name: Prepare Windows build environment
+        shell: pwsh
+        run: |
+          $gitRoot = Split-Path (Split-Path (Get-Command git.exe).Source)
+          Join-Path $gitRoot 'bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          'SKIPPY_PYTHON=python' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          '__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Enable the MSVC developer environment
+        shell: pwsh
+        run: ./scripts/enable-msvc-dev-env.ps1
+      - name: Install the Vulkan SDK
+        if: matrix.variant == 'vulkan'
+        shell: bash
+        run: just ci-vulkan-sdk 1.4.328.1
+      - name: Build, package and check
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows.ps1 \
+            -Backend "${{ matrix.variant }}" -BuildProfile release -RuntimeOnly
+          cargo build --release --locked -p skippy-cli \
+            --no-default-features --features trace,dynamic-native-runtime
+          bundle="skippy-${RELEASE_TAG}-windows-x86_64-${{ matrix.variant }}"
+          mkdir -p "stage/$bundle/native-runtimes"
+          cp -a dist/native-runtimes/. "stage/$bundle/native-runtimes/"
+          cp target/release/skippy.exe LICENSE LICENSE-APACHE LICENSING.md "stage/$bundle/"
+          "stage/$bundle/skippy.exe" --version
+          "stage/$bundle/skippy.exe" --runtime-bundle "stage/$bundle/native-runtimes"/* doctor
+          mkdir dist-win
+          tar -C stage -czf "dist-win/$bundle.tar.gz" "$bundle"
+          (cd dist-win && sha256sum "$bundle.tar.gz" > "$bundle.tar.gz.sha256")
+          cat "dist-win/$bundle.tar.gz.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.variant }}
+          path: dist-win/*
+          if-no-files-found: error
   start:
     name: Start on ${{ matrix.image }}
     needs: build
@@ -114,7 +186,8 @@ jobs:
           ./skippy --runtime-bundle native-runtimes/*/ doctor
   draft:
     name: Draft release
-    needs: [build, start]
+    if: startsWith(github.ref, 'refs/tags/qm-v')
+    needs: [build, start, build-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
