@@ -332,6 +332,8 @@ struct RowCache {
     metal_f32: BTreeMap<(String, u64), Vec<f64>>,
     /// The same rows decoded with [`WeightRounding::MetalF16`].
     metal_f16: BTreeMap<(String, u64), Vec<f64>>,
+    /// The same rows decoded with [`WeightRounding::F16Scale`].
+    f16_scale: BTreeMap<(String, u64), Vec<f64>>,
     /// Row indices checked per weight; every row for a router.
     picked: BTreeMap<String, Vec<usize>>,
     /// The (position, expert) pairs whose expert matmuls are checked, for
@@ -401,6 +403,7 @@ impl RowCache {
             WeightRounding::Exact => return self.load(weights, weight, row),
             WeightRounding::MetalF32 => &mut self.metal_f32,
             WeightRounding::MetalF16 => &mut self.metal_f16,
+            WeightRounding::F16Scale => &mut self.f16_scale,
         };
         if let std::collections::btree_map::Entry::Vacant(entry) =
             map.entry((weight.to_owned(), row))
@@ -438,6 +441,9 @@ fn matmul_errors(
     let need_metal_f16 = profiles
         .iter()
         .any(|p| p.weight_rounding() == WeightRounding::MetalF16);
+    let need_f16_scale = profiles
+        .iter()
+        .any(|p| p.weight_rounding() == WeightRounding::F16Scale);
     let mut checks = Vec::with_capacity(shape.slices.len());
     for g in cache.checked_slices(m, position, shape.slices.len()) {
         let (base, input) = shape.slices[g];
@@ -460,6 +466,14 @@ fn matmul_errors(
                     &m.weight,
                     base + r as u64,
                     WeightRounding::MetalF16,
+                )?;
+            }
+            if need_f16_scale {
+                cache.load_rounded(
+                    weights,
+                    &m.weight,
+                    base + r as u64,
+                    WeightRounding::F16Scale,
                 )?;
             }
         }
@@ -487,6 +501,13 @@ fn matmul_errors(
                 true => picked
                     .iter()
                     .map(|&r| (r, cache.metal_f16[&key(r)].as_slice()))
+                    .collect(),
+                false => Vec::new(),
+            },
+            f16_scale: match need_f16_scale {
+                true => picked
+                    .iter()
+                    .map(|&r| (r, cache.f16_scale[&key(r)].as_slice()))
                     .collect(),
                 false => Vec::new(),
             },

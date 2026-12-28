@@ -47,7 +47,10 @@ fn block_len(profile: Profile) -> usize {
         | Profile::Q8MulHalfSums
         | Profile::Q8MulHalfSumsDp4a
         | Profile::Q8MulF32
-        | Profile::CpuQ8 => 32,
+        | Profile::CpuQ8
+        | Profile::VulkanQ8Sums
+        | Profile::VulkanQ8SumsVector
+        | Profile::VulkanQ8F16Scale => 32,
     }
 }
 

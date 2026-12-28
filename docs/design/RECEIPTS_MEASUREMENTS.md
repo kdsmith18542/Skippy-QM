@@ -334,6 +334,163 @@ the NVIDIA Vulkan driver.
   weights, more margin for Q8_0 weights on integrated GPUs, and a prefill
   cost inside the serving budget.
 
+### Vulkan integer-dot profile
+
+Measured on 2026-12-26 on a software Vulkan driver, not on a GPU: VROOOM on
+an x86-64 CPU (subgroup size 4, `fp16`, integer dot products, no cooperative
+matrices). The model was a 6-layer Qwen3-shaped GGUF with random weights,
+split over two stages, context 1,024, at most 12 generated tokens. Set
+`SKIPPY_EXPERIMENTAL_VULKAN_RECEIPTS=1` for both stages and the auditor.
+
+`quantize_q8_1.comp` rounds an activation as `cpu_q8_0` does. For Q4_K and
+Q5_K weights the shaders then apply the minimum to a sum per 32 values, which
+`quantize_q8_1.comp` stores as f16. `cpu_q8_0` has no such sum. The matrix
+shader (`mul_mmq.comp`, prefill) also rounds the weight scales to f16, and the
+vector shader (`mul_mat_vecq.comp`, decode) does not, so each has a profile.
+For Q6_K weights the matrix shader rounds the scale of every 16 weights to f16,
+which `vulkan_q8_1_f16_scale` models. The audits below ran without that
+profile.
+
+| Node | Claimed | Profiles | Audits that passed | Failing Q4_K and Q5_K columns | Worst column error |
+|---|---|---|---|---|---|
+| Q4_K_M or Q5_K_M, honest | The same file | `cpu_q8_0` | 0 of 6 | 139 of 568 | 2.3e-3 |
+| Q4_K_M, honest | The same file | Vulkan sums | 4 of 4 | 0 of 390 | 9.6e-4 |
+| Q5_K_M, honest | The same file | Vulkan sums | 4 of 4 | 0 of 378 | 6.9e-4 |
+| Q4_K_M | Q5_K_M | Vulkan sums | 0 of 1 | 104 of 104 | 1.3e-1 |
+| Q5_K_M | Q4_K_M | Vulkan sums | 0 of 1 | 102 of 102 | 1.2e-1 |
+| Q4_K_M | Q4_K_M with 3% noise in one matrix per layer | Vulkan sums | 0 of 1 | 15 of 94 | 1.3e-1 |
+
+- In the 8 honest audits, the worst column of 178 of 198 matrices was under
+  1e-5. The other 20 matrices reached up to 9.6e-4, against a limit of 1e-3.
+- Those errors are near-ties in the activation, most often on `attn_output`.
+  The audit repairs a near-tie only past the limit, so the error of a column
+  under it is reported as it is. An auditor built to repair every column over
+  1e-5 ran 42 honest audits of a second 6-layer random-weight model, with
+  Q4_K_M, Q5_K_M and Q8_0 weights. Of 4,129 columns with q4_K, q5_K and q8_0
+  weights, it repaired 50, and all but one were then under 1e-6. The other
+  stayed at 9.9e-4 and was not traced. The 377 columns with q6_K weights
+  reached up to 2.8e-4.
+- 3 of those 42 audits failed, each on the check of the reply text, which
+  ended inside a character. All 8 audits of a node that served Q4_K_M or
+  Q5_K_M and claimed the other failed on the weights.
+
+**An output head on the CPU.** llama.cpp leaves the output matrix in CPU memory
+when the logits of 512 tokens do not fit the driver's buffer limit (297 MiB for
+151,936 tokens), whatever the batch size of the stage. Every layer is still on
+the device, so the stage issues receipts as `Vulkan0`. The head of a Q4_K_M
+file has Q6_K weights, for which the CPU rounds the activation as `cpu_q8_K`
+does. The head check did not have that profile, and refused honest nodes.
+Measured on 2026-12-28 with the 6-layer model, on llvmpipe (Mesa 26.2.4), which
+has such a limit, and on VROOOM with `GGML_VK_FORCE_MAX_BUFFER_SIZE` at 200 MiB:
+
+| Node, claimed as Q4_K_M | Driver | Without `cpu_q8_K` | With it | Head error with it |
+|---|---|---|---|---|
+| Q4_K_M, honest | llvmpipe | 0 of 3 passed | 5 of 5 passed | up to 2.1e-7 |
+| Q4_K_M, honest | VROOOM, limited | 0 of 1 passed | 2 of 2 passed | up to 1.9e-7 |
+| Q4_K_M with the lowest bit of every head weight cleared | llvmpipe | Not run | 0 of 4 passed | 1.8e-2 to 6.0e-2 |
+
+The same profiles on an NVIDIA RTX 3060 (driver 610.57.04, subgroup size 32),
+with trained Qwen3 models split over two stages, 24 to 72 generated tokens, and
+a quarter of the turns sampled at temperature 0.7. "Off" sets
+`GGML_VK_DISABLE_COOPMAT=1` and `GGML_VK_DISABLE_COOPMAT2=1`, which makes
+llama.cpp use the integer-dot shaders.
+
+| Weights | Cooperative matrices | Honest audits that passed | Worst column error |
+|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | Off | 12 of 12 | 8.6e-4 |
+| Qwen3-0.6B Q5_K_M | Off | 12 of 12 | 9.8e-4 |
+| Qwen3-0.6B Q8_0 | Off | 12 of 12 | 8.2e-4 |
+| Qwen3-4B Q4_K_M | Off | 8 of 8 | 5.5e-4 |
+| Qwen3-4B Q5_K_M | Off | 8 of 8 | 6.4e-4 |
+| Qwen3-0.6B Q4_K_M | On | 8 of 8 | 3.9e-4 |
+| Qwen3-0.6B Q5_K_M | On | 8 of 8 | 4.1e-4 |
+| Qwen3-0.6B Q8_0 | On | 8 of 8 | 6.1e-6 |
+
+- A node that served one quant of Qwen3-0.6B and claimed another failed 15 of
+  15 audits.
+- With cooperative matrices off, all 15 matrices over 5e-4 were
+  `attn_output`.
+
+An NVIDIA RTX 3070 Ti (driver 580.65.06, subgroup size 32), with the same
+setup and cooperative matrices off for Vulkan. The nodes ran release
+`qm-v0.80.18-12`, and the auditor had the repair that computes a changed
+block sum again in f16.
+
+| Weights | Backend | Honest audits that passed | Worst column error |
+|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | CUDA | 11 of 11 | 8.8e-5 |
+| Qwen3-0.6B Q5_K_M | CUDA | 8 of 8 | 5.4e-4 |
+| Qwen3-0.6B Q8_0 | CUDA | 6 of 6 | 7.0e-4 |
+| Qwen3-4B Q4_K_M | CUDA | 6 of 6 | 4.8e-4 |
+| Qwen3-0.6B Q4_K_M | Vulkan | 10 of 10 | 8.1e-4 |
+| Qwen3-0.6B Q5_K_M | Vulkan | 8 of 8 | 9.6e-4 |
+| Qwen3-0.6B Q8_0 | Vulkan | 6 of 6 | 8.1e-4 |
+| Qwen3-4B Q4_K_M | Vulkan | 6 of 6 | 8.2e-4 |
+
+- A node that served Q4_K_M or Q5_K_M and claimed the other failed 6 of 6
+  audits on each backend.
+- One honest column, on Vulkan, was past the limit. The repair with and
+  without the f16 sum corrected it, so no audit result differed.
+- In the Q4_K_M and Q5_K_M runs, 36 columns were over 2.5e-4. Trying the
+  repair on them brought 30 under 1e-5, and 7 with a linear change of the
+  block sum.
+- Q8_0 prompt columns on CUDA had a steady error of 1e-4 to 2e-4, because
+  the profile rounds an activation scale to f16 that the kernel keeps in f32.
+- q6_K prompt columns on Vulkan had one of the same size, from the f16 weight
+  scales. Checked again with `vulkan_q8_1_f16_scale`, the median error of 34
+  opened columns of Qwen3-0.6B Q4_K_M went from 1.2e-4 to 9.7e-8. The worst,
+  9.3e-5, was the only one over 1e-5.
+- Vulkan with turns of about 1,600 tokens (Qwen3-0.6B Q4_K_M, context 4,096):
+  3 of 3 honest audits passed.
+- Recording receipts made Vulkan generate 20% slower: 89 tokens per second
+  against 111, the means of 4 runs each (Qwen3-0.6B Q4_K_M, both stages on
+  one card, an 869-token prompt). The serving budget is 3%. The effect on
+  prompt processing was not measured.
+- Not measured: Vulkan on an AMD or Intel GPU, routed experts, contexts over
+  4,096, cached prefixes, and several lanes.
+
+The serving cost on an NVIDIA RTX 4060 Ti 16 GB, when the recorder copied the
+committed values to the host: both stages on one card, 1,095-token prompts,
+the means of 12 runs each, in tokens per second. Cooperative matrices are off
+except in the last row.
+
+| Setup | Qwen3-0.6B Q4_K_M prefill | Decode | Qwen3-4B Q4_K_M prefill | Decode |
+|---|---|---|---|---|
+| Receipts off | 2,009 | 119.4 | 955 | 62.5 |
+| Receipts on | 1,381 (-31%) | 113.8 (-5%) | 620 (-35%) | 60.0 (-4%) |
+| Off, `GGML_VK_DISABLE_FUSION=1` | 1,952 (-3%) | 114.0 (-5%) | 956 (0%) | 60.8 (-3%) |
+| On, `GGML_VK_DISABLE_FUSION=1` | 1,387 (-31%) | 110.3 (-8%) | 615 (-36%) | 57.6 (-8%) |
+| Off, cooperative matrices on | 2,226 (+11%) | 118.5 (-1%) | 1,472 (+54%) | 62.4 (0%) |
+
+- With receipts on, both costs are over the budgets of 10% for prefill and 3%
+  for decode.
+- Shader fusion explains little of the prefill cost.
+- The Vulkan backend now computes the digests on the device
+  (`ggml_backend_receipt_digest_buffers`, `receipt_digest.comp`).
+  `GGML_VK_DISABLE_RECEIPT_DIGEST=1` brings the copy back. On VROOOM, a turn
+  had the same stage roots both ways, 8 of 8 honest audits of a tiny
+  random-weight model passed, and a node that served Q4_K_M and claimed Q8_0
+  failed its audit.
+
+The same measurement on another RTX 4060 Ti 16 GB (driver 620.85.02), with the
+digests computed on the device. "Copied" sets
+`GGML_VK_DISABLE_RECEIPT_DIGEST=1`.
+
+| Setup | Qwen3-0.6B Q4_K_M prefill | Decode | Qwen3-4B Q4_K_M prefill | Decode |
+|---|---|---|---|---|
+| Receipts off | 1,865 | 116.9 | 939 | 59.9 |
+| On, digests on the device | 1,810 (-3%) | 112.3 (-4%) | 922 (-2%) | 60.5 (+1%) |
+| On, copied | 1,334 (-28%) | 118.4 (+1%) | 607 (-35%) | 59.6 (0%) |
+
+- Prefill is within its budget on both models, and decode on the 4B model.
+- The 0.6B decode runs vary by about 10%, so its 4% is not resolved. Its median
+  prefill is 8% slower.
+- 12 of 12 honest audits passed (8 on 0.6B, 4 on 4B). A node that served
+  Qwen3-0.6B Q4_K_M and claimed Q5_K_M failed 3 of 3.
+- `skippy serve` sometimes crashed while its process exited, after the model
+  was unloaded, in a background thread of the NVIDIA driver. It happened with
+  receipts on and off, and on a build without the digests.
+
 ### Metal, 2026-11-11
 
 Measured on an Apple M6 with 24 GB, macOS 27. Two-stage Qwen3-4B split

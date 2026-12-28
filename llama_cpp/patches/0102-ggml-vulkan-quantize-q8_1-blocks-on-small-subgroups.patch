@@ -1,0 +1,33 @@
+From 7cb2a31d8b9ef60f56627b3a916655ef06ede752 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 26 Dec 2026 07:17:26 +0000
+Subject: [PATCH] ggml-vulkan: quantize q8_1 blocks on subgroups smaller than 8
+
+The shader quantizes a block of 32 values with 8 invocations. A workgroup as
+wide as a subgroup of 4 holds no whole block, so every group wrote the first
+blocks. Such a device gets the shader without subgroup operations, in a
+workgroup of 8.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b9ce466ee..e0d57d48a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3671,10 +3671,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         }
+     }
+ 
+-    if (device->subgroup_clustered && device->subgroup_require_full_support) {
++    if (device->subgroup_size >= 8 && device->subgroup_clustered && device->subgroup_require_full_support) {
+         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
+     } else {
+-        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * std::max(device->subgroup_size, 8u) / 8, 1, 1}, { std::max(device->subgroup_size, 8u) }, 1);
+     }
+ 
+     for (uint32_t i = 0; i < p021_max_gqa_ratio; ++i) {
+-- 
+2.43.0
+

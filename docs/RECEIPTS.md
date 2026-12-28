@@ -145,7 +145,12 @@ The full list, with the threat model, is in
   A Mesh node does not advertise receipts for a runtime on an unaudited
   backend. Vulkan lost its profiles on 2026-11-10: an
   honest Vulkan node with Q4_K_M weights on an integrated GPU passed 2 of
-  16 audits.
+  16 audits. `SKIPPY_EXPERIMENTAL_VULKAN_RECEIPTS=1`, set for the stages and
+  for the auditor, turns on experimental profiles for the integer-dot
+  kernels with Q8_0, Q4_K_M and Q5_K_M weights. They were tried on two
+  NVIDIA cards, and on no AMD or Intel GPU. They are not qualified, so do not
+  act on a failed audit made with the variable set. See
+  [the measurement](design/RECEIPTS_MEASUREMENTS.md#vulkan-integer-dot-profile).
 - Every matrix product of the stage runs on one backend. A stage that
   offloads only some of its layers issues no receipts, with the same
   warning. llama.cpp counts the output layer as one more layer and
@@ -153,6 +158,9 @@ The full list, with the threat model, is in
   that starts at layer `s` of a model with `n` layers when it is at
   least `n + 1 - s`, or -1. For Qwen3-4B (36 layers), the first stage
   needs 37, and 99 or -1 cover any stage.
+  One exception, with the experimental Vulkan profiles: llama.cpp may leave
+  the output matrix on the CPU when the driver's buffer limit is small. The
+  stage still issues receipts, and the head check accepts the CPU's rounding.
 - A stage with no layer offloaded (`--n-gpu-layers 0`, or the CPU as its
   selected device) in a runtime that has a GPU issues no receipts unless
   op offload is off (`--op-offload=false`, or `op_offload = false` in the
@@ -1337,13 +1345,18 @@ tables, and the numbers of earlier builds, are in
   on your hardware.
 - Prefill was about 3% slower in the same rounds: 14,880 tok/s with
   receipts on, against 15,308 tok/s with receipts off.
-- On CUDA, the recorder hashes the committed values on the GPU and copies
-  digests. Other backends copy the values to the host.
+- On CUDA, Metal and Vulkan, the recorder hashes the committed values on the
+  GPU and copies digests. A backend without that function copies the values to
+  the host, as does a Vulkan device without 64-bit shader integers or buffer
+  addresses.
 - A stage with a recorder uses the dense-mask attention and not the
   per-sequence row lists. A stage that serves more than one sequence from
   a unified cache pays for this in decode.
-- A Vulkan stage does not record. On 2026-11-10, prefill on Vulkan was 2.4
-  to 2.5 times slower with a recorder, before Vulkan lost its receipts.
+- A Vulkan stage does not record by default. With the experimental profiles
+  on, prefill on an RTX 4060 Ti was 2% to 3% slower, and decode between 4%
+  slower and 1% faster. With the values copied to the host, prefill was 28%
+  to 35% slower
+  ([the measurement](design/RECEIPTS_MEASUREMENTS.md#vulkan-integer-dot-profile)).
 - Metal does not record. On 2026-11-11, on a test build that let it
   record, decode was 1.2% slower and prefill 11.5% slower.
 - More than one lane was not measured on this build.
