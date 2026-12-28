@@ -44,15 +44,15 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/gg
 index 262fa8876..e81ca257e 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
-@@ -248,6 +248,8 @@ ggml_backend_reg_t ggml_backend_vk_reg();
+@@ -245,6 +245,8 @@ size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buf
+ void ggml_backend_vk_free(ggml_backend_t backend);
+ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size);
+ ggml_backend_reg_t ggml_backend_vk_reg();
++bool ggml_backend_vk_receipt_digest(ggml_backend_t backend, const uint64_t * descs, const ggml_backend_buffer_t * buffers,
++        int n_descs, const uint32_t * cells, int n_cells, ggml_backend_buffer_t out_buffer, void * out);
  
  // comm
  #if !defined(_WIN32)
-+bool ggml_backend_vk_receipt_digest(ggml_backend_t backend, const uint64_t * descs, const ggml_backend_buffer_t * buffers,
-+        int n_descs, const uint32_t * cells, int n_cells, ggml_backend_buffer_t out_buffer, void * out);
- void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends);
- void ggml_backend_vk_comm_free(void * comm_ctx);
- bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tensors);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
 index 026ad8935..022fd364e 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
