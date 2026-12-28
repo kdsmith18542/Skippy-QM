@@ -1424,6 +1424,14 @@ unsafe extern "C" {
     ) -> bool;
 }
 unsafe extern "C" {
+    #[doc = " @brief Overwrites the attention state of every cell no sequence uses.\n\n Dropping a sequence frees its cells but leaves what it computed in them.\n With `idle`, which promises that no session is running, the compute and\n output buffers of the last batches are overwritten too.\n Returns false, and the caller must assume state was left, when the model\n keeps state in more than plain attention cells or a buffer cannot be zeroed.\n The caller must serialize this with every other use of the model."]
+    pub fn skippy_model_wipe_unused_state(
+        model: *mut skippy_model,
+        idle: bool,
+        out_wiped_cells: *mut u64,
+    ) -> bool;
+}
+unsafe extern "C" {
     #[doc = " @brief Keeps freed recurrent checkpoint buffers for later saves, up to `max_bytes`, and allocates all of them now.\n\n Without recurrent memory there are no checkpoint buffers and this reserves nothing.\n `out_reserved_bytes` receives the bytes of the buffers then held for reuse."]
     pub fn skippy_model_reserve_resident_checkpoints(
         model: *mut skippy_model,

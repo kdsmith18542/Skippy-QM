@@ -1,0 +1,502 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kdsmith18542 <kdsmith18542@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:33:50 -0600
+Subject: [PATCH] skippy: overwrite the state that ended work leaves behind
+
+Dropping a sequence frees its cells but leaves the keys and values it computed
+in them until another prompt reuses the cells, and the last batches stay in the
+compute and output buffers and in the work buffers of the Vulkan backend.
+skippy_model_wipe_unused_state zeroes them, for models whose whole state is
+plain attention cells, and reports failure for any other so that a caller never
+takes state for forgotten. Token lists are zeroed as they are dropped.
+---
+ ggml/include/ggml-alloc.h            |  4 ++
+ ggml/include/ggml-backend.h          |  2 +
+ ggml/src/ggml-alloc.c                | 14 +++++++
+ ggml/src/ggml-backend.cpp            |  5 +++
+ ggml/src/ggml-cpu/ggml-cpu.cpp       | 12 ++++++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 23 ++++++++++++
+ include/skippy/state.h               | 15 ++++++++
+ src/llama-batch.cpp                  | 15 ++++++++
+ src/llama-batch.h                    |  3 ++
+ src/llama-context.cpp                | 48 ++++++++++++++++++++++++
+ src/llama-context.h                  |  4 ++
+ src/llama-kv-cache.cpp               | 49 ++++++++++++++++++++++++
+ src/llama-kv-cache.h                 |  5 +++
+ src/skippy/resident_prefix.cpp       |  1 +
+ src/skippy/runtime_support.h         |  5 +++
+ src/skippy/session.cpp               |  1 +
+ src/skippy/state_memory.cpp          | 56 ++++++++++++++++++++++++++++
+ 17 files changed, 262 insertions(+)
+
+diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
+index 81cce2e2a..c38b6b6c7 100644
+--- a/ggml/include/ggml-alloc.h
++++ b/ggml/include/ggml-alloc.h
+@@ -73,6 +73,10 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
+ 
+ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
+ 
++// calls `visit` once for every buffer that holds graph data
++typedef void (*ggml_gallocr_buffer_visitor)(ggml_backend_buffer_t buffer, void * user_data);
++GGML_API void ggml_gallocr_visit_buffers(ggml_gallocr_t galloc, ggml_gallocr_buffer_visitor visit, void * user_data);
++
+ // Utils
+ // Create a buffer and allocate all the tensors in a ggml_context
+ 
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index fc49fefef..12eebc762 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -537,6 +537,8 @@ extern "C" {
+ 
+     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
+     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
++    // calls `visit` once for every compute buffer; their contents are only valid while a graph runs
++    GGML_API void                       ggml_backend_sched_visit_buffers(ggml_backend_sched_t sched, void (*visit)(ggml_backend_buffer_t buffer, void * user_data), void * user_data);
+ 
+     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
+     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 90082d861..7f65f114a 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -1113,6 +1113,20 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
+     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+ }
+ 
++void ggml_gallocr_visit_buffers(ggml_gallocr_t galloc, ggml_gallocr_buffer_visitor visit, void * user_data) {
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        // zero for a missing buffer and for one shared with a previous id
++        if (ggml_gallocr_get_buffer_size(galloc, i) == 0) {
++            continue;
++        }
++        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
++            if (galloc->buffers[i]->chunks[c]) {
++                visit(galloc->buffers[i]->chunks[c], user_data);
++            }
++        }
++    }
++}
++
+ // utils
+ 
+ static struct ggml_tensor ** ggml_backend_alloc_ctx_tensors_from_buft_collect(
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 68d553905..ba5f9d2a9 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2724,6 +2724,11 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
+     return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
+ }
+ 
++void ggml_backend_sched_visit_buffers(ggml_backend_sched_t sched, void (*visit)(ggml_backend_buffer_t buffer, void * user_data), void * user_data) {
++    GGML_ASSERT(sched);
++    ggml_gallocr_visit_buffers(sched->galloc, visit, user_data);
++}
++
+ void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
+     GGML_ASSERT(sched);
+     int backend_index = ggml_backend_sched_backend_id(sched, backend);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index b98948e14..0024864f9 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -665,7 +665,19 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
+     GGML_UNUSED(reg);
+ }
+ 
++// Zeroes the work buffer, which keeps converted inputs of the last graph.
++static void ggml_backend_cpu_wipe_work_data(ggml_backend_t backend) {
++    struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *) backend->context;
++    if (ctx->work_data) {
++        memset(ctx->work_data, 0, ctx->work_size);
++    }
++}
++
+ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (strcmp(name, "ggml_backend_wipe_work_data") == 0) {
++        void (*fct)(ggml_backend_t) = ggml_backend_cpu_wipe_work_data;
++        return (void *)fct;
++    }
+     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
+         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
+         return (void *)fct;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b9ce466ee..22edd4a54 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -17592,6 +17592,25 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
+     return devices[device];
+ }
+ 
++// Zero what finished graphs left in the buffers this backend keeps for later ones.
++static void ggml_backend_vk_wipe_work_data(ggml_backend_t backend) {
++    GGML_ASSERT(ggml_backend_is_vk(backend));
++    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
++    ggml_vk_synchronize(ctx);
++    // the staging buffer of the device is shared with other backends on it
++    std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
++    for (vk_buffer * buf : { &ctx->prealloc_x, &ctx->prealloc_y, &ctx->prealloc_split_k, &ctx->prealloc_add_rms_partials,
++                             &ctx->sync_staging, &ctx->device->sync_staging }) {
++        if (*buf != nullptr && (*buf)->size > 0) {
++            ggml_vk_buffer_memset(*buf, 0, 0, (*buf)->size);
++        }
++    }
++    // the next graph converts its inputs again instead of trusting the last ones
++    ctx->prealloc_y_last_pipeline_used = nullptr;
++    ctx->prealloc_y_last_tensor_used = nullptr;
++    ctx->prealloc_y_last_k_padded = false;
++}
++
+ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     UNUSED(reg);
+ #if !defined(_WIN32)
+@@ -17605,6 +17624,10 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+         return (void *) ggml_backend_vk_comm_allreduce_tensor;
+     }
+ #endif
++    if (strcmp(name, "ggml_backend_wipe_work_data") == 0) {
++        void (*fct)(ggml_backend_t) = ggml_backend_vk_wipe_work_data;
++        return (void *) fct;
++    }
+     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
+         return (void *) ggml_backend_vk_fusion_get;
+     }
+diff --git a/include/skippy/state.h b/include/skippy/state.h
+index a60b53de5..0179273b9 100644
+--- a/include/skippy/state.h
++++ b/include/skippy/state.h
+@@ -40,6 +40,21 @@ LLAMA_API uint32_t skippy_model_kv_pool_cells(const struct skippy_model * model)
+ LLAMA_API bool skippy_model_shared_kv_usage(
+         const struct skippy_model * model, uint64_t * used, uint64_t * total);
+ 
++/**
++ * @brief Overwrites the attention state of every cell no sequence uses.
++ *
++ * Dropping a sequence frees its cells but leaves what it computed in them.
++ * With `idle`, which promises that no session is running, the compute and
++ * output buffers of the last batches are overwritten too.
++ * Returns false, and the caller must assume state was left, when the model
++ * keeps state in more than plain attention cells or a buffer cannot be zeroed.
++ * The caller must serialize this with every other use of the model.
++ */
++LLAMA_API bool skippy_model_wipe_unused_state(
++        struct skippy_model * model,
++        bool idle,
++        uint64_t * out_wiped_cells);
++
+ /**
+  * @brief Keeps freed recurrent checkpoint buffers for later saves, up to `max_bytes`, and allocates all of them now.
+  *
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index 5ecdca996..e1e08e752 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -1064,6 +1064,21 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
+     return ubatch_add(idxs, 1, true);
+ }
+ 
++// clear() keeps a buffer for the next batch, and with it whatever that batch does not overwrite
++template <typename T>
++static void wipe_vector(std::vector<T> & data) {
++    data.resize(data.capacity());
++    std::fill(data.begin(), data.end(), T{});
++    data.clear();
++}
++
++void llama_batch_allocr::wipe() {
++    clear();
++    wipe_vector(token_vec);
++    wipe_vector(embd_vec);
++    wipe_vector(state_vec);
++}
++
+ void llama_batch_allocr::clear() {
+     n_outputs = 0;
+ 
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index db9f3e30a..6cec548c2 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -212,6 +212,9 @@ public:
+             bool output_all,
+             bool activation_positions = false);
+ 
++    // forget the last batch and overwrite the inputs its buffers still hold
++    void wipe();
++
+     const llama_batch & get_batch() const;
+ 
+     uint32_t get_n_tokens()  const;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e1e3db454..d9c019edb 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -20,6 +20,11 @@
+ #include "skippy/receipts_internal.h"
+ #include "skippy/trace_scope.h"
+ 
++#if defined(__linux__)
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
+ #include <algorithm>
+ #include <atomic>
+ #include <cinttypes>
+@@ -1073,6 +1078,49 @@ llama_synchronized_outputs llama_context::synchronize_outputs() {
+     return llama_synchronized_outputs(*this);
+ }
+ 
++// Zeroes a buffer. Host pages are handed back to the kernel where that makes them read as zeros,
++// since a compute buffer is mostly never touched and writing it would map all of it. Memory a device
++// driver allocated for the host keeps its contents then, although the call succeeds.
++static void wipe_buffer(ggml_backend_buffer_t buffer) {
++#if defined(__linux__)
++    if (ggml_backend_buffer_get_type(buffer) == ggml_backend_cpu_buffer_type()) {
++        const uintptr_t page  = (uintptr_t) sysconf(_SC_PAGESIZE);
++        const uintptr_t begin = (uintptr_t) ggml_backend_buffer_get_base(buffer);
++        const uintptr_t end   = begin + ggml_backend_buffer_get_size(buffer);
++        const uintptr_t first = (begin + page - 1) & ~(page - 1);
++        const uintptr_t last  = end & ~(page - 1);
++        if (first < last && madvise((void *) first, last - first, MADV_DONTNEED) == 0) {
++            memset((void *) begin, 0, first - begin);
++            memset((void *) last,  0, end - last);
++            return;
++        }
++    }
++#endif
++    ggml_backend_buffer_clear(buffer, 0);
++}
++
++void llama_context::wipe_scratch() {
++    synchronize();
++    // the next batch builds its graph again instead of trusting inputs an earlier one set
++    gf_res_prev_active = nullptr;
++    for (auto & res : gf_res_prev) {
++        if (res) { res->reset(); }
++    }
++    ggml_backend_sched_visit_buffers(sched.get(), [](ggml_backend_buffer_t buffer, void *) { wipe_buffer(buffer); }, nullptr);
++    if (buf_output) {
++        ggml_backend_buffer_clear(buf_output.get(), 0);
++    }
++    balloc->wipe();
++    for (auto & backend : backends) {
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
++        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        auto wipe_work_data = reg ? (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_wipe_work_data") : nullptr;
++        if (wipe_work_data) {
++            wipe_work_data(backend.get());
++        }
++    }
++}
++
+ void llama_context::synchronize() {
+     if (!sched || t_output_reader_ctx == this) {
+         return;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 4f9b5558c..c470638d7 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -121,6 +121,10 @@ struct llama_context {
+     void sched_reserve();
+     void sched_reserve(const skippy_graph_build_inputs & graph_build_inputs);
+ 
++    // Overwrites what the last batches left in the compute and output buffers. No output may be
++    // read afterwards until another batch ran.
++    void wipe_scratch();
++
+     void synchronize();
+ 
+     // synchronizes and reorders the outputs, for llama_output_reader
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 463febed6..61fb760f2 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -585,6 +585,55 @@ void llama_kv_cache::clear_cells_through(uint32_t cell) {
+     cells_cleared = upto;
+ }
+ 
++int64_t llama_kv_cache::wipe_free_cells() {
++    if (!std::all_of(cell_tensors.begin(), cell_tensors.end(), [](const ggml_tensor * t) {
++            return ggml_backend_buffer_has_memset(t->buffer);
++        })) {
++        return -1;
++    }
++    skippy_trace::scope trace("llama.kv_wipe_free_cells");
++    // cells above the mark of a lazily cleared pool were never written
++    const uint32_t limit = clear_lazily ? cells_cleared : get_size();
++    int64_t wiped = 0;
++    for (uint32_t s = 0; s < n_stream; ++s) {
++        const auto & cells = v_cells[s];
++        for (uint32_t begin = 0; begin < limit; ) {
++            if (!cells.is_empty(begin)) {
++                ++begin;
++                continue;
++            }
++            uint32_t end = begin + 1;
++            while (end < limit && cells.is_empty(end)) {
++                ++end;
++            }
++            for (const auto & layer : layers) {
++                for (ggml_tensor * t : { layer.k, layer.v, layer.k_idx }) {
++                    if (t == nullptr || std::find(cell_tensors.begin(), cell_tensors.end(), t) == cell_tensors.end()) {
++                        continue;
++                    }
++                    if (t == layer.v && v_trans) {
++                        // [cell, row, stream]: every row holds one element of each cell
++                        const size_t element = ggml_element_size(t);
++                        const size_t rows    = t->nb[2]/(get_size()*element);
++                        for (size_t row = 0; row < rows; ++row) {
++                            ggml_backend_tensor_memset(t, 0, s*t->nb[2] + (row*get_size() + begin)*element, (end - begin)*element);
++                        }
++                    } else {
++                        ggml_backend_tensor_memset(t, 0, s*t->nb[2] + (size_t) begin*t->nb[1], (size_t) (end - begin)*t->nb[1]);
++                    }
++                }
++            }
++            wiped += end - begin;
++            begin = end;
++        }
++    }
++    // zeroing maps the pages of released chunks again, so hand them back once more
++    std::fill(chunk_released.begin(), chunk_released.end(), false);
++    release_free_chunks();
++    trace.set_value("cells", wiped);
++    return wiped;
++}
++
+ void llama_kv_cache::clear_eagerly() {
+     if (!clear_lazily) {
+         return;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 4c492b51b..af87c895f 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -151,6 +151,11 @@ public:
+ 
+     void clear(bool data) override;
+ 
++    // Overwrites the K and V bytes of every cell no sequence uses and returns how many cells that
++    // was. Removing a sequence only frees its cells; what it computed stays in them until reused.
++    // Returns -1, with nothing overwritten, when a buffer cannot zero a byte range.
++    int64_t wipe_free_cells();
++
+     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+     void seq_keep(llama_seq_id seq_id)                                                          override;
+diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
+index ee4453771..86a4443cf 100644
+--- a/src/skippy/resident_prefix.cpp
++++ b/src/skippy/resident_prefix.cpp
+@@ -469,6 +469,7 @@ enum skippy_status skippy_session_drop_sequence(skippy_session * session, int32_
+         if (const auto found = checkpoints.find(cache_seq_id); found != checkpoints.end()) {
+             release_recurrent(*session->stage_model, skippy_memory_recurrent_adapter(memory),
+                     cache_seq_id, found->second.recurrent);
++            skippy_overwrite_tokens(found->second.tokens);
+             checkpoints.erase(found);
+         }
+         return skippy_success(error);
+diff --git a/src/skippy/runtime_support.h b/src/skippy/runtime_support.h
+index 1d0a807cd..0f5fd0825 100644
+--- a/src/skippy/runtime_support.h
++++ b/src/skippy/runtime_support.h
+@@ -38,6 +38,11 @@ int32_t skippy_claim_execution_lane(skippy_model * model);
+ void skippy_release_execution_lane(skippy_model * model, int32_t seq_id);
+ void skippy_mark_context_work_pending(skippy_model * model);
+ void skippy_mark_context_synchronized(skippy_model * model);
++// Zeroes a token list about to be freed; volatile so the writes are not optimized away.
++inline void skippy_overwrite_tokens(std::vector<llama_token> & tokens) {
++    volatile llama_token * data = tokens.data();
++    for (size_t i = 0; i < tokens.size(); ++i) { data[i] = 0; }
++}
+ void skippy_synchronize_context_if_pending(skippy_model * model);
+ bool skippy_memory_needs_verify_checkpoint(llama_memory_t memory);
+ void skippy_mtp_clear_session_state(skippy_session * session);
+diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
+index 98a3d4439..82955d7e2 100644
+--- a/src/skippy/session.cpp
++++ b/src/skippy/session.cpp
+@@ -379,6 +379,7 @@ enum skippy_status skippy_session_reset(
+             session->token_history.resize(static_cast<size_t>(session->borrowed_prefix_tokens));
+         }
+     } else {
++        skippy_overwrite_tokens(session->token_history);
+         session->token_history.clear();
+     }
+     session->signal_history.clear();
+diff --git a/src/skippy/state_memory.cpp b/src/skippy/state_memory.cpp
+index 699d23e3e..98e275d2c 100644
+--- a/src/skippy/state_memory.cpp
++++ b/src/skippy/state_memory.cpp
+@@ -2,6 +2,7 @@
+ #include "llama-impl.h"
+ #include "skippy/state.h"
+ #include "skippy/runtime.h"
++#include "skippy/runtime_support.h"
+ #include "skippy/runtime_types.h"
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+@@ -216,3 +217,58 @@ extern "C" uint32_t skippy_model_memory_cache_capabilities(const skippy_model *
+     }
+     return capabilities;
+ }
++
++// The caches whose free cells hold everything a dropped sequence leaves behind, or nothing for a
++// memory that keeps state elsewhere too: recurrent cells, indexers, pooled checkpoints.
++static bool wipeable_caches(llama_memory_t memory, std::vector<llama_kv_cache *> & caches) {
++    if (auto * plain = dynamic_cast<llama_kv_cache *>(memory)) {
++        caches.push_back(plain);
++        return true;
++    }
++    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory)) {
++        caches.push_back(iswa->get_base());
++        caches.push_back(iswa->get_swa());
++        return true;
++    }
++    return false;
++}
++
++extern "C" bool skippy_model_wipe_unused_state(skippy_model * model, bool idle, uint64_t * wiped) {
++    if (!model || !model->ctx || !wiped) {
++        return false;
++    }
++    try {
++        std::lock_guard<std::mutex> lock(model->resident_prefix_mutex);
++        skippy_synchronize_context_if_pending(model);
++        std::vector<llama_kv_cache *> caches;
++        if (!wipeable_caches(model->ctx->get_memory(), caches)) {
++            return false;
++        }
++        if (model->mtp_ctx && model->mtp_ctx->get_memory()) {
++            llama_synchronize(model->mtp_ctx);
++            if (!wipeable_caches(model->mtp_ctx->get_memory(), caches)) {
++                return false;
++            }
++        }
++        uint64_t cells = 0;
++        for (auto * cache : caches) {
++            const int64_t count = cache->wipe_free_cells();
++            if (count < 0) {
++                return false;
++            }
++            cells += static_cast<uint64_t>(count);
++        }
++        if (idle) {
++            model->ctx->wipe_scratch();
++            if (model->mtp_ctx) {
++                model->mtp_ctx->wipe_scratch();
++            }
++        }
++        // a memset may only be queued on a device; the caller relies on it having happened
++        llama_synchronize(model->ctx);
++        *wiped = cells;
++        return true;
++    } catch (...) {
++        return false;
++    }
++}
+-- 
+2.53.0
+

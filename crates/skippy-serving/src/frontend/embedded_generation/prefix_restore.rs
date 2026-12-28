@@ -51,7 +51,15 @@ impl StageOpenAiBackend {
         // The replay, first-token and fused restore paths decode without the
         // split DFlash flag, so a split DFlash request takes the chain prefix
         // restore below and decodes as usual.
-        if allowed && request.max_tokens > 0 && request.draft.is_none() && !request.split_dflash() {
+        // A labelled prompt does too: the others repeat a kept token, which
+        // no stage computed for this request, or send the prompt's token ids
+        // to later stages.
+        if allowed
+            && request.max_tokens > 0
+            && request.draft.is_none()
+            && !request.split_dflash()
+            && !request.labels_prompt(self.kv.is_some())
+        {
             let current = *request
                 .prompt_token_ids
                 .last()
@@ -111,11 +119,14 @@ impl StageOpenAiBackend {
                 request,
                 session_key,
                 downstream,
-                chain_restore_tokens(
-                    self.kv.as_ref(),
-                    request.config.downstream.is_some(),
-                    prefill_tokens,
-                ),
+                self.labelled_restore_tokens(request, session_key, prefill_tokens)
+                    .unwrap_or_else(|| {
+                        chain_restore_tokens(
+                            self.kv.as_ref(),
+                            request.config.downstream.is_some(),
+                            prefill_tokens,
+                        )
+                    }),
             )?
         {
             chain_restored_tokens = restore.restored_tokens;
@@ -141,6 +152,40 @@ impl StageOpenAiBackend {
             fused_first_decode,
         })
     }
+}
+
+impl StageOpenAiBackend {
+    /// What a labelled prompt asks every stage to reopen: nearly all it shares
+    /// with what stage 0 kept, for models whose stages can reopen a kept
+    /// prompt anywhere. Other prompts stop at the shared checkpoint.
+    fn labelled_restore_tokens<'a>(
+        &self,
+        request: &EmbeddedStageZeroGeneration<'_>,
+        session_key: &str,
+        prefill_tokens: &'a [i32],
+    ) -> Option<&'a [i32]> {
+        let kv = self.kv.as_ref()?;
+        if !request.labels_prompt(true)
+            || !kv.records_resident_prefixes()
+            || kv.resident_requires_checkpoint()
+        {
+            return None;
+        }
+        let base = self.local_kv_message_base(session_key, request.ids);
+        let identity = kv.prefill_identity(request.config, &base, 0, prefill_tokens);
+        let shared = kv.probe_resident_prefix(&identity)?.token_count;
+        let restore = common_restore_boundary(shared, kv.shared_prefix_stride_tokens());
+        kv.meets_shared_prefix_min_tokens(restore)
+            .then(|| &prefill_tokens[..restore.min(prefill_tokens.len())])
+    }
+}
+
+/// The last stride boundary before the end of what stage 0 shares with a kept
+/// prompt. Stage 0 also keeps the prompt's last token, which later stages
+/// first see while decoding and do not record.
+fn common_restore_boundary(shared: usize, stride: usize) -> usize {
+    let below = shared.saturating_sub(1);
+    below - below % stride.max(1)
 }
 
 /// The longest prefix a split chain restore may ask every stage to reopen.
@@ -248,6 +293,15 @@ mod tests {
             chain_restore_tokens(Some(&microbatch_kv), true, &tokens),
             &tokens[..47_104]
         );
+    }
+
+    #[test]
+    fn a_labelled_restore_ends_before_the_token_only_stage_0_keeps() {
+        assert_eq!(super::common_restore_boundary(900, 128), 896);
+        assert_eq!(super::common_restore_boundary(897, 128), 896);
+        assert_eq!(super::common_restore_boundary(896, 128), 768);
+        assert_eq!(super::common_restore_boundary(0, 128), 0);
+        assert_eq!(super::common_restore_boundary(5, 0), 4);
     }
 
     #[test]

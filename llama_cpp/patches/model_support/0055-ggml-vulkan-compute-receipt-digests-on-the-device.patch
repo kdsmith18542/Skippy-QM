@@ -1,4 +1,4 @@
-From 172d58011c31914bb6093a9d974b2b089c1895e2 Mon Sep 17 00:00:00 2001
+From 3cf64dc951348cf45d98eb98b876ce562388594b Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Sat, 26 Dec 2026 16:10:59 -0600
 Subject: [PATCH] ggml-vulkan: compute receipt digests on the device
@@ -323,7 +323,7 @@ index dd6838031..a85cd2ef0 100644
      bool submit_pending {};
      bool almost_ready_fence_pending {};
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 970faee9a..c6075c004 100644
+index f95fd57b0..a2e19ba03 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -4132,6 +4132,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
@@ -358,10 +358,10 @@ index 970faee9a..c6075c004 100644
  
      ctx->prealloc_y_last_pipeline_used = nullptr;
      ctx->prealloc_y_last_tensor_used = nullptr;
-@@ -17606,6 +17617,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
-         return (void *) ggml_backend_vk_comm_allreduce_tensor;
+@@ -17629,6 +17640,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+         void (*fct)(ggml_backend_t) = ggml_backend_vk_wipe_work_data;
+         return (void *) fct;
      }
- #endif
 +    if (strcmp(name, "ggml_backend_receipt_digest_buffers") == 0) {
 +        return (void *) ggml_backend_vk_receipt_digest;
 +    }
@@ -1067,5 +1067,5 @@ index 000000000..951753500
 +    return result;
 +}
 -- 
-2.53.0
+2.43.0
 

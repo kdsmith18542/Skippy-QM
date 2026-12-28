@@ -942,6 +942,7 @@ mod tests {
             prefill_admission: Default::default(),
             retention: StageKvRetention::default(),
             persistence: Some(policy),
+            idle_limit_secs: None,
         }
     }
 

@@ -38,6 +38,7 @@ pub(crate) use exact_state::{
     CaptureAdmission, ExactStateAdmissionBudget, ExactStateKvExport, SessionEndCapture,
 };
 mod identity;
+mod idle;
 mod l2_serving;
 mod l3_eviction;
 pub mod lifecycle;
@@ -55,6 +56,7 @@ mod turn_persistence;
 
 pub use l3_eviction::SchedulerL3EvictionRanker;
 pub use lifecycle::{KvLifecycleEvent, KvLifecycleObserver, TurnPersistSkipReason};
+pub(crate) use records::PROMPT_LABELS_TOKENIZER_ID;
 pub use records::{
     AttachedPage, ExactStateRecord, ExactStateRestore, ExactStateRetentionPriority,
     LookupBatchOutcome, PrefillKvIdentity, RecordPageOutcome, ResidentActivationRecord,
@@ -205,6 +207,8 @@ pub struct KvStageIntegration {
     pub(crate) resident_config: ResidentCacheConfig,
     /// What finished requests may keep resident beyond the active sessions.
     pub(crate) retention: StageKvRetention,
+    /// How long an unused prefix stays, and which were used since when.
+    pub(crate) idle: Option<Arc<idle::IdleLimit>>,
     /// Budget and deadline of the shutdown flush; `None` when it is off.
     pub(crate) shutdown_flush_limits: Option<resident_offload::FlushLimits>,
     /// When the stop in progress must be over, set once the scheduler's
@@ -739,6 +743,11 @@ impl KvStageIntegration {
 
     pub(crate) fn payload_is_exact_state(&self) -> bool {
         self.payload.is_exact_state()
+    }
+
+    /// Distance between the prompt positions stages agree to reopen at.
+    pub(crate) fn shared_prefix_stride_tokens(&self) -> usize {
+        usize::try_from(self.checkpoint_policy.stride_tokens).unwrap_or(usize::MAX)
     }
 
     /// Whether the serving tier retains native resident prefixes independently

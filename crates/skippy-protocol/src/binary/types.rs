@@ -260,6 +260,10 @@ pub mod state_flags {
     /// stage 0 and the final stage hold. Other stages forward them as they
     /// are and compute without them.
     pub const TOKEN_IDS_SEALED: i32 = 1 << 28;
+    /// On a prefill or prefix-restore message: the token ids are labels that
+    /// say only whether two prompts of one conversation start the same.
+    /// Stages key their prompt caches by them and compute without them.
+    pub const TOKEN_IDS_LABELLED: i32 = 1 << 29;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,6 +592,10 @@ impl StageStateHeader {
         }
     }
 
+    pub fn token_ids_labelled(self) -> bool {
+        self.flags & state_flags::TOKEN_IDS_LABELLED != 0
+    }
+
     /// The accepted verify window to retire before running this message, as
     /// `(token_start, token_count)`; see `state_flags::RETIRED_WINDOW_TOKENS_MASK`.
     pub fn retired_window(self, pos_start: i32) -> Option<(u64, u64)> {
@@ -758,6 +766,15 @@ impl StageWireMessage {
     pub fn withhold_token_ids(&mut self) {
         self.tokens.fill(0);
         self.state.current_token = 0;
+    }
+
+    /// Replaces the token ids with as many cache labels.
+    pub fn label_token_ids(&mut self, labels: &[i32]) {
+        debug_assert_eq!(self.tokens.len(), labels.len());
+        self.tokens.clear();
+        self.tokens.extend_from_slice(labels);
+        self.state.current_token = 0;
+        self.state.flags |= state_flags::TOKEN_IDS_LABELLED;
     }
 
     pub fn verify_window_id(&self) -> Option<i32> {

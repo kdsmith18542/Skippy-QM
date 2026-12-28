@@ -463,6 +463,26 @@ pub unsafe fn skippy_model_shared_kv_usage(
     function.is_some_and(|read| unsafe { read(model, used, total) })
 }
 
+type SkippyModelWipeUnusedStateFn = unsafe extern "C" fn(*mut Model, bool, *mut u64) -> bool;
+
+/// Returns false for runtimes without the optional symbol, as for a model
+/// whose unused state cannot be overwritten.
+///
+/// # Safety
+/// The model and output pointers must be valid. The caller must serialize access
+/// with every other use of the model.
+pub unsafe fn skippy_model_wipe_unused_state(
+    model: *mut Model,
+    idle: bool,
+    wiped: *mut u64,
+) -> bool {
+    static FUNCTION: OnceLock<Option<SkippyModelWipeUnusedStateFn>> = OnceLock::new();
+    let function =
+        FUNCTION.get_or_init(|| symbols().lookup_optional(b"skippy_model_wipe_unused_state\0"));
+    // SAFETY: The caller supplies valid pointers and holds exclusive access.
+    function.is_some_and(|wipe| unsafe { wipe(model, idle, wiped) })
+}
+
 pub(crate) fn skippy_clef_read_cancellable_fn() -> Option<crate::ClefReadCancellableFn> {
     static CACHE: OnceLock<Option<crate::ClefReadCancellableFn>> = OnceLock::new();
     *CACHE.get_or_init(|| symbols().lookup_optional(b"skippy_clef_read_cancellable\0"))

@@ -50,9 +50,8 @@ pub(super) fn finish_restore(
     // Keep this inside the restore transaction: a history failure must retire
     // the imported state rather than allow a partially restored cache hit.
     let tokens = identity
-        .token_ids
-        .get(..restored.token_count)
+        .session_token_ids(restored.token_count)
         .context("restored state extends beyond its prefix token identity")?;
-    runtime.restore_token_history(session_id, tokens)?;
+    runtime.restore_token_history(session_id, &tokens)?;
     Ok(Some(restored))
 }

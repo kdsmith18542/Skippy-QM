@@ -450,7 +450,10 @@ pub(in crate::binary_transport) fn binary_message_base(
         stage_index: 0,
         topology_id: config.topology_id.clone(),
         model_id: Some(config.model_id.clone()),
-        tokenizer_id: None,
+        tokenizer_id: message
+            .state
+            .token_ids_labelled()
+            .then(|| crate::kv_integration::PROMPT_LABELS_TOKENIZER_ID.to_string()),
         chat_template_id: crate::stage_request_class::stage_cache_namespace(config, message.state),
         seq: Some(message.state.seq_id.max(0) as u64),
     }
@@ -1051,6 +1054,15 @@ fn upstream_layer_range(
         .map(|stage| (stage.layer_start as i32, stage.layer_end as i32))
 }
 
+/// Whether a prompt message came without anything to key a cache by. Every
+/// such prompt of one length would look the same.
+pub(in crate::binary_transport) fn prompt_token_ids_withheld(message: &StageWireMessage) -> bool {
+    message.kind.is_prefill()
+        && !message.state.token_ids_labelled()
+        && message.tokens.len() > 1
+        && message.tokens.iter().all(|token| *token == 0)
+}
+
 pub(in crate::binary_transport) fn token_sideband_or_fill(
     message: &StageWireMessage,
 ) -> Result<Vec<i32>> {
@@ -1173,6 +1185,7 @@ pub(in crate::binary_transport) fn prefix_cache_test_config() -> StageConfig {
             prefill_admission: Default::default(),
             retention: Default::default(),
             persistence: None,
+            idle_limit_secs: None,
         }),
         native_mtp_enabled: true,
         load_mode: LoadMode::RuntimeSlice,
@@ -1220,10 +1233,10 @@ mod tests {
         BinaryStageExecutionOptions, DeferredDFlashDraft, RuntimeState,
         decode_record_tokens_sideband, dflash_early_verdict,
         first_decode_message_with_full_prompt_sideband, is_decode_frame_batch_candidate,
-        is_decode_step_frame, prefix_cache_test_config, run_binary_stage_message,
-        run_deferred_dflash_draft, stage_output_activation_capacity, take_ready_downstream,
-        take_warm_or_connect_downstream, token_sideband_or_fill, warm_downstream_is_healthy,
-        warm_downstream_preconnect_enabled_from,
+        is_decode_step_frame, prefix_cache_test_config, prompt_token_ids_withheld,
+        run_binary_stage_message, run_deferred_dflash_draft, stage_output_activation_capacity,
+        take_ready_downstream, take_warm_or_connect_downstream, token_sideband_or_fill,
+        warm_downstream_is_healthy, warm_downstream_preconnect_enabled_from,
     };
     use skippy_protocol::binary::{StageStateHeader, StageWireMessage, WireMessageKind};
     use std::{
@@ -1552,6 +1565,17 @@ mod tests {
 
         assert_eq!(exec_tokens, vec![104]);
         assert_eq!(prompt_tokens, &[101, 102, 103, 104]);
+    }
+
+    #[test]
+    fn only_a_prompt_without_ids_or_labels_is_withheld() {
+        let mut message = test_message(WireMessageKind::PrefillEmbd, 3);
+        message.tokens = vec![5, 0, 6];
+        assert!(!prompt_token_ids_withheld(&message));
+        message.withhold_token_ids();
+        assert!(prompt_token_ids_withheld(&message));
+        message.label_token_ids(&[91, 92, 93]);
+        assert!(!prompt_token_ids_withheld(&message));
     }
 
     #[test]

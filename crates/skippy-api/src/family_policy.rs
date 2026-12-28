@@ -63,6 +63,7 @@ impl FamilyPolicy {
             prefill_admission: Default::default(),
             retention: Default::default(),
             persistence: None,
+            idle_limit_secs: None,
         })
     }
 }

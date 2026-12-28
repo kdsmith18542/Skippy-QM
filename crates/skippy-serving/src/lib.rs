@@ -53,6 +53,7 @@ pub mod stage_session;
 pub mod telemetry;
 pub mod thinking_probe;
 pub mod tokenizer;
+pub mod zeroing_allocator;
 
 // Re-export key types for consumers
 pub use embedded::{

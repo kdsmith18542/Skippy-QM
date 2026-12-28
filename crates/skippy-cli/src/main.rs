@@ -32,6 +32,10 @@ use cli::{Cli, Command, OutputFormat};
 use std::io::IsTerminal;
 use std::sync::Arc;
 
+#[global_allocator]
+static ALLOCATOR: skippy_serving::zeroing_allocator::ZeroingAllocator =
+    skippy_serving::zeroing_allocator::ZeroingAllocator;
+
 /// Stack for the thread that drives the application future. The process main
 /// thread gets 1 MiB on Windows (8 MiB on Linux), which an unoptimized build
 /// overflows when model preparation needs deeply nested native calls.

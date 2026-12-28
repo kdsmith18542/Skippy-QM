@@ -51,4 +51,5 @@
 0051-models-let-custom-graph-inputs-opt-into-graph-reuse.patch
 0052-skippy-require-steady-decode-to-reuse-its-graph.patch
 0053-llama-skip-rollback-inputs-that-a-graph-does-not-use.patch
-0054-ggml-vulkan-compute-receipt-digests-on-the-device.patch
+0054-skippy-overwrite-the-state-ended-work-leaves.patch
+0055-ggml-vulkan-compute-receipt-digests-on-the-device.patch

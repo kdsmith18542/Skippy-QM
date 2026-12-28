@@ -679,6 +679,7 @@ fn select_binary_stage_kv(
     let kv = KvStageIntegration::from_runtime_with_l3_manager(config, runtime, l3_manager, None)?
         .map(Arc::new);
     if let Some(kv) = kv.as_ref() {
+        kv.start_idle_sweeps(runtime)?;
         let mut attrs = lifecycle_attrs(config);
         attrs.extend(
             kv.attrs()
