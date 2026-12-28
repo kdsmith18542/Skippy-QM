@@ -113,8 +113,12 @@ fn estimated_activation_bytes(token_count: usize, activation_width: i32) -> usiz
         .unwrap_or(0)
 }
 
+/// A labelled prompt is computed again for every reply, so none is kept to
+/// repeat. Keeping one takes a cache entry for every generated token.
 pub(super) fn request_allows_exact_replay(request: &EmbeddedStageZeroGeneration<'_>) -> bool {
-    request.draft.is_none() && sampling_replay_safe(request.sampling)
+    request.draft.is_none()
+        && request.prompt_labels.is_none()
+        && sampling_replay_safe(request.sampling)
 }
 
 fn exact_replay_cache_key(
@@ -254,7 +258,10 @@ impl StageOpenAiBackend {
                                 "activate embedded stage-0 session before resident-prefix eviction",
                             )?;
                         if let Some(target_tokens) = target_tokens {
-                            scheduler_kv.evict_resident_prefix_for_tokens(
+                            // Kept prompts go only when the pool is short, as
+                            // on later stages; otherwise every prompt would
+                            // empty the cache that the next one needs.
+                            scheduler_kv.evict_resident_prefix_for_prefill(
                                 runtime,
                                 &scheduler_session_id,
                                 target_tokens,

@@ -235,6 +235,9 @@ pub(in crate::frontend) struct EmbeddedStageZeroGeneration<'a> {
     /// The final stage's draft-context counters, from its latest replies.
     pub(in crate::frontend) split_dflash_health: SplitDFlashHealth,
     pub(in crate::frontend) prompt_token_ids: &'a [i32],
+    /// What later stages key their prompt caches by in place of the prompt's
+    /// token ids, when stage 0 has a cache and the request has a cache key.
+    pub(in crate::frontend) prompt_labels: Option<Vec<i32>>,
     pub(in crate::frontend) recurrent_cache_prefix_token_ids: Option<&'a [i32]>,
     pub(in crate::frontend) max_tokens: u32,
     pub(in crate::frontend) sampling: &'a SamplingConfig,
@@ -389,15 +392,37 @@ impl EmbeddedStageZeroGeneration<'_> {
     }
 
     /// Whether later stages get zeros in place of this generation's token
-    /// ids. They compute from activations, so they need the ids only to record
-    /// a prompt cache, to draft, or to sample by what came before. The final
-    /// stage also compares a verify window's guesses, which go sealed.
+    /// ids. They compute from activations, so they need the ids only to
+    /// draft, to sample by what came before, or to record a prompt cache,
+    /// for which labels do as well. The final stage also compares a verify
+    /// window's guesses, which go sealed.
     pub(in crate::frontend) fn withholds_token_ids(&self, prefix_cache: bool) -> bool {
-        !prefix_cache
+        (!prefix_cache || self.prompt_labels.is_some())
             && self.native_mtp_draft_tokens() == 0
             && !self.split_dflash()
             && self.chat_sampling_metadata.is_none()
             && !sampling_reads_history(self.sampling)
+    }
+
+    /// Takes the prompt's token ids out of a prefill or prefix-restore
+    /// message, leaving labels where later stages keep a prompt cache.
+    pub(in crate::frontend) fn hide_prompt_token_ids(
+        &self,
+        message: &mut skippy_protocol::binary::StageWireMessage,
+        prefix_cache: bool,
+    ) {
+        if !self.withholds_token_ids(prefix_cache) {
+            return;
+        }
+        match self.prompt_labels.as_deref() {
+            Some(labels) => label_prompt_message(message, labels),
+            None => message.withhold_token_ids(),
+        }
+    }
+
+    /// Whether later stages keep this prompt under labels.
+    pub(in crate::frontend) fn labels_prompt(&self, prefix_cache: bool) -> bool {
+        self.prompt_labels.is_some() && self.withholds_token_ids(prefix_cache)
     }
 
     /// Draft depth to request of the final stage on decode and verify messages.
@@ -407,6 +432,18 @@ impl EmbeddedStageZeroGeneration<'_> {
         } else {
             0
         }
+    }
+}
+
+/// Labels the prompt tokens a message carries. Tokens the labels do not cover
+/// are withheld, so that a message never leaves with ids in it.
+fn label_prompt_message(message: &mut skippy_protocol::binary::StageWireMessage, labels: &[i32]) {
+    let covered = usize::try_from(message.pos_start)
+        .ok()
+        .and_then(|start| labels.get(start..start.checked_add(message.tokens.len())?));
+    match covered {
+        Some(labels) => message.label_token_ids(labels),
+        None => message.withhold_token_ids(),
     }
 }
 
@@ -849,6 +886,29 @@ mod tests {
 #[cfg(test)]
 mod withheld_token_id_tests {
     use super::*;
+
+    #[test]
+    fn prompt_messages_carry_the_labels_of_their_own_positions() {
+        use skippy_protocol::binary::{StageWireMessage, WireMessageKind};
+        let labels = [91, 92, 93, 94];
+        let message = |pos_start: i32, tokens: Vec<i32>| {
+            let mut message = StageWireMessage::configure_generation(1, 2, 4, None, None);
+            message.kind = WireMessageKind::PrefillEmbd;
+            message.pos_start = pos_start;
+            message.state.current_token = *tokens.last().unwrap();
+            message.tokens = tokens;
+            label_prompt_message(&mut message, &labels);
+            message
+        };
+        let middle = message(1, vec![7, 8]);
+        assert_eq!(middle.tokens, [92, 93]);
+        assert_eq!(middle.state.current_token, 0);
+        assert!(middle.state.token_ids_labelled());
+        for outside in [message(3, vec![7, 8]), message(-1, vec![7, 8])] {
+            assert_eq!(outside.tokens, [0, 0]);
+            assert_eq!(outside.state.current_token, 0);
+        }
+    }
 
     #[test]
     fn only_history_free_sampling_lets_token_ids_be_withheld() {

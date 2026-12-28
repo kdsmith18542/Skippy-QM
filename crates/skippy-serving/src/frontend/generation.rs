@@ -8,6 +8,7 @@ mod incremental_text;
 mod live_request_defaults;
 mod parsing;
 mod persistent_lanes;
+mod prompt_labels;
 mod queue;
 mod request_defaults;
 mod server;

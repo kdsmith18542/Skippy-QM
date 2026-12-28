@@ -56,7 +56,26 @@ pub struct PrefillKvIdentity {
     pub token_ids: Vec<i32>,
 }
 
+/// The tokenizer id of an identity whose tokens are prompt labels
+/// (`state_flags::TOKEN_IDS_LABELLED`): they name a prompt but are not in the
+/// model's vocabulary.
+pub(crate) const PROMPT_LABELS_TOKENIZER_ID: &str = "prompt-labels";
+
 impl PrefillKvIdentity {
+    /// The token history for a session that restores the first `count` tokens
+    /// of this identity, or `None` past its end. A stage that has only labels
+    /// keeps zeros, as it does when it computes the prompt.
+    pub(crate) fn session_token_ids(&self, count: usize) -> Option<std::borrow::Cow<'_, [i32]>> {
+        let tokens = self.token_ids.get(..count)?;
+        Some(
+            if self.identity.tokenizer_id == PROMPT_LABELS_TOKENIZER_ID {
+                vec![0; count].into()
+            } else {
+                tokens.into()
+            },
+        )
+    }
+
     /// Request tier its cache namespace was built for.
     pub fn request_tier(&self) -> skippy_inference_api::InferenceRequestTier {
         let namespace = Some(self.identity.chat_template_id.as_str()).filter(|ns| !ns.is_empty());
@@ -264,6 +283,16 @@ mod resident_miss_reason_tests {
 mod exact_state_retention_priority_tests {
     use super::{CaptureAdmission, ExactStateRetentionPriority, PrefillKvIdentity};
     use skippy_inference_api::{InferenceRequestClass, InferenceRequestTier};
+
+    #[test]
+    fn a_session_restored_by_labels_gets_no_label_as_history() {
+        let mut prefix = identity(None);
+        prefix.token_ids = vec![7, 8, 9];
+        assert_eq!(prefix.session_token_ids(2).as_deref(), Some(&[7, 8][..]));
+        prefix.identity.tokenizer_id = super::PROMPT_LABELS_TOKENIZER_ID.to_string();
+        assert_eq!(prefix.session_token_ids(2).as_deref(), Some(&[0, 0][..]));
+        assert!(prefix.session_token_ids(4).is_none());
+    }
 
     fn identity(namespace: Option<String>) -> PrefillKvIdentity {
         let mut id = crate::kv_proto::PageIdentity::default();

@@ -344,8 +344,11 @@ impl DecodeLoop<'_, '_> {
 
     fn forward_serial_token(&mut self, decode_step: u32) -> InferenceResult<SerialReply> {
         // Later stages read the whole context only to record it in a prompt
-        // cache; without one it would only grow every message.
+        // cache; without one it would only grow every message. A labelled
+        // prompt is recorded as it is computed, and its messages must not show
+        // how long the conversation is.
         let uses_context_sideband = self.backend.kv.is_some()
+            && !self.request.labels_prompt(true)
             && decode_uses_context_sideband(
                 &self.tokens.context,
                 self.tokens.current,

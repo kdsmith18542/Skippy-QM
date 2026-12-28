@@ -470,6 +470,10 @@ impl StageOpenAiBackend {
                             }),
                         split_dflash_health: Default::default(),
                         prompt_token_ids,
+                        prompt_labels: self
+                            .kv
+                            .as_ref()
+                            .and_then(|_| ids.cache.prompt_labels(prompt_token_ids)),
                         recurrent_cache_prefix_token_ids,
                         max_tokens,
                         sampling,

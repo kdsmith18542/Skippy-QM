@@ -55,6 +55,7 @@ mod turn_persistence;
 
 pub use l3_eviction::SchedulerL3EvictionRanker;
 pub use lifecycle::{KvLifecycleEvent, KvLifecycleObserver, TurnPersistSkipReason};
+pub(crate) use records::PROMPT_LABELS_TOKENIZER_ID;
 pub use records::{
     AttachedPage, ExactStateRecord, ExactStateRestore, ExactStateRetentionPriority,
     LookupBatchOutcome, PrefillKvIdentity, RecordPageOutcome, ResidentActivationRecord,
@@ -739,6 +740,11 @@ impl KvStageIntegration {
 
     pub(crate) fn payload_is_exact_state(&self) -> bool {
         self.payload.is_exact_state()
+    }
+
+    /// Distance between the prompt positions stages agree to reopen at.
+    pub(crate) fn shared_prefix_stride_tokens(&self) -> usize {
+        usize::try_from(self.checkpoint_policy.stride_tokens).unwrap_or(usize::MAX)
     }
 
     /// Whether the serving tier retains native resident prefixes independently

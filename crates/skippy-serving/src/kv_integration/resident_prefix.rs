@@ -449,11 +449,11 @@ impl KvStageIntegration {
             if token_count == 0 {
                 continue;
             }
-            let restore = runtime.restore_resident_prefix(
-                session_id,
-                radix_hit.value.seq_id,
-                &token_ids[..token_count],
-            );
+            let history = identity
+                .session_token_ids(token_count)
+                .context("restored prefix extends beyond its token identity")?;
+            let restore =
+                runtime.restore_resident_prefix(session_id, radix_hit.value.seq_id, &history);
             restore?;
             let resident_entries = self
                 .radix
