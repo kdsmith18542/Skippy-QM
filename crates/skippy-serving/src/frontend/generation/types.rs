@@ -146,6 +146,21 @@ impl InferenceBackendMode {
             Self::EmbeddedStageZero { .. } => Self::EMBEDDED_STAGE_ZERO_LABEL,
         }
     }
+
+    /// The runtime session a text request computes in. A split chain names it
+    /// by the wire session ID; everything else by the session label. Capacity
+    /// reserved under any other name would never count as used.
+    pub(in crate::frontend) fn runtime_session_key(
+        &self,
+        ids: &super::InferenceGenerationIds,
+    ) -> String {
+        match self {
+            Self::EmbeddedStageZero { config, .. } if config.downstream.is_some() => {
+                ids.session_id.to_string()
+            }
+            _ => ids.session_label.clone(),
+        }
+    }
 }
 
 pub(in crate::frontend) struct PhaseTimer {
