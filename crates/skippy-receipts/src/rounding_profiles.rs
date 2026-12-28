@@ -184,9 +184,14 @@ pub fn profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static 
 /// that transform `W` on small batches: CUDA `block_sums` MMQ (`Q4_K`,
 /// `Q5_K`), the same weights on Vulkan, and Metal `mul_mv_mma_gen` (`Q4_0`, `Q4_1`, which divide `xb->d`
 /// by `16.h` in half precision for batches of 2..16 or 3..16).
+///
+/// llama.cpp leaves the output matrix on the CPU when the logits of 512
+/// tokens do not fit the Vulkan driver's buffer limit, with every layer on
+/// the device and `Vulkan` as the stage's backend. So a Vulkan head may have
+/// the CPU's rounding too: `CpuQ8` for Q8_0, `CpuQ8K` for Q6_K.
 pub fn head_profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'static [Profile]> {
-    use crate::ggml_types::{GGML_BF16, GGML_F16, GGML_Q4_0, GGML_Q4_1};
-    use Profile::{Bf16, CpuQ8, F16, Raw, Tf32Rtz};
+    use crate::ggml_types::{GGML_BF16, GGML_F16, GGML_Q4_0, GGML_Q4_1, GGML_Q6_K};
+    use Profile::{Bf16, CpuQ8, CpuQ8K, F16, Raw, Tf32Rtz};
     let profiles = profiles_for(family, weight_type)?;
     if profiles.iter().any(|p| p.block_sums().is_some()) {
         return None;
@@ -196,6 +201,7 @@ pub fn head_profiles_for(family: BackendFamily, weight_type: u32) -> Option<&'st
         (BackendFamily::Metal, GGML_F16) => Some(&[Raw, Tf32Rtz, F16]),
         (BackendFamily::Metal, GGML_BF16) => Some(&[Raw, Tf32Rtz, Bf16]),
         (BackendFamily::Metal, _) => Some(&[Raw]),
+        (BackendFamily::Vulkan, GGML_Q6_K) => Some(&[Raw, F16, CpuQ8, CpuQ8K]),
         (BackendFamily::Vulkan, _) => Some(&[Raw, F16, CpuQ8]),
         _ => Some(profiles),
     }
@@ -373,10 +379,8 @@ mod tests {
                 profiles.contains(&Profile::VulkanQ8F16Scale),
                 t == GGML_Q6_K
             );
-            assert_eq!(
-                head_profiles_for(BackendFamily::Vulkan, t),
-                Some(&[Profile::Raw, Profile::F16, Profile::CpuQ8][..])
-            );
+            // a layer on the CPU is a partial offload, which gets no receipts
+            assert!(!profiles.contains(&Profile::CpuQ8K));
         }
         // the norms of every file are f32
         assert_eq!(
@@ -385,6 +389,21 @@ mod tests {
         );
         for t in [GGML_F16, GGML_BF16, GGML_Q4_0, GGML_Q4_1, GGML_Q2_K] {
             assert_eq!(profiles_for(BackendFamily::Vulkan, t), None);
+        }
+    }
+
+    /// The CPU may compute the head of a Vulkan stage, so the head has every
+    /// profile that the CPU has for the type.
+    #[test]
+    fn a_vulkan_head_may_have_the_rounding_of_the_cpu() {
+        use Profile::{CpuQ8, CpuQ8K, F16, Raw};
+        let vulkan = |t| head_profiles_for(BackendFamily::Vulkan, t).unwrap();
+        assert_eq!(vulkan(GGML_Q8_0), [Raw, F16, CpuQ8]);
+        assert_eq!(vulkan(GGML_Q6_K), [Raw, F16, CpuQ8, CpuQ8K]);
+        for t in [GGML_Q8_0, GGML_Q6_K] {
+            for profile in head_profiles_for(BackendFamily::Cpu, t).unwrap() {
+                assert!(vulkan(t).contains(profile));
+            }
         }
     }
 

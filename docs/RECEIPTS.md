@@ -158,6 +158,9 @@ The full list, with the threat model, is in
   that starts at layer `s` of a model with `n` layers when it is at
   least `n + 1 - s`, or -1. For Qwen3-4B (36 layers), the first stage
   needs 37, and 99 or -1 cover any stage.
+  One exception, with the experimental Vulkan profiles: llama.cpp may leave
+  the output matrix on the CPU when the driver's buffer limit is small. The
+  stage still issues receipts, and the head check accepts the CPU's rounding.
 - A stage with no layer offloaded (`--n-gpu-layers 0`, or the CPU as its
   selected device) in a runtime that has a GPU issues no receipts unless
   op offload is off (`--op-offload=false`, or `op_offload = false` in the

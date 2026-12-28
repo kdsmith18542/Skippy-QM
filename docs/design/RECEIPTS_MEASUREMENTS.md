@@ -374,6 +374,21 @@ profile.
   ended inside a character. All 8 audits of a node that served Q4_K_M or
   Q5_K_M and claimed the other failed on the weights.
 
+**An output head on the CPU.** llama.cpp leaves the output matrix in CPU memory
+when the logits of 512 tokens do not fit the driver's buffer limit (297 MiB for
+151,936 tokens), whatever the batch size of the stage. Every layer is still on
+the device, so the stage issues receipts as `Vulkan0`. The head of a Q4_K_M
+file has Q6_K weights, for which the CPU rounds the activation as `cpu_q8_K`
+does. The head check did not have that profile, and refused honest nodes.
+Measured on 2026-12-28 with the 6-layer model, on llvmpipe (Mesa 26.2.4), which
+has such a limit, and on VROOOM with `GGML_VK_FORCE_MAX_BUFFER_SIZE` at 200 MiB:
+
+| Node, claimed as Q4_K_M | Driver | Without `cpu_q8_K` | With it | Head error with it |
+|---|---|---|---|---|
+| Q4_K_M, honest | llvmpipe | 0 of 3 passed | 5 of 5 passed | up to 2.1e-7 |
+| Q4_K_M, honest | VROOOM, limited | 0 of 1 passed | 2 of 2 passed | up to 1.9e-7 |
+| Q4_K_M with the lowest bit of every head weight cleared | llvmpipe | Not run | 0 of 4 passed | 1.8e-2 to 6.0e-2 |
+
 The same profiles on an NVIDIA RTX 3060 (driver 610.57.04, subgroup size 32),
 with trained Qwen3 models split over two stages, 24 to 72 generated tokens, and
 a quarter of the turns sampled at temperature 0.7. "Off" sets
