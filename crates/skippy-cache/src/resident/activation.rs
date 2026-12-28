@@ -99,6 +99,19 @@ impl<F: Clone> ResidentActivationCache<F> {
         }
     }
 
+    /// Advances with every lookup and record; see [`Self::drop_unused_since`].
+    pub fn epoch(&self) -> u64 {
+        self.clock
+    }
+
+    /// Drop entries last used at or before `epoch` and return how many.
+    pub fn drop_unused_since(&mut self, epoch: u64) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| entry.last_used > epoch);
+        self.resident_bytes = self.entries.values().map(|entry| entry.byte_size).sum();
+        before - self.entries.len()
+    }
+
     pub fn stats(&self) -> ResidentActivationStats {
         ResidentActivationStats {
             entries: self.entries.len(),

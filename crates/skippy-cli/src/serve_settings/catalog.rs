@@ -288,6 +288,13 @@ pub const OPTIONS: &[OptionSpec] = &[
         "KV cells finished requests keep resident for reuse: a token count or unbounded",
     ),
     option(
+        "prefix-cache-idle-secs",
+        "cache",
+        "kv_cache.idle_limit_secs",
+        Kind::Unsigned,
+        "Drop and overwrite kept prefixes unused for this many seconds; unset keeps them",
+    ),
+    option(
         "prefill-admission",
         "cache",
         "kv_cache.prefill_admission",

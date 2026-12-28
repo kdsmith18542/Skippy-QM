@@ -199,6 +199,44 @@ async fn metered_split_completion_stops_before_denied_decode() -> Result<()> {
     Ok(())
 }
 
+/// A prompt that almost fills the context must be served while prefixes are
+/// kept: stage 0's reservation has to shrink as the prompt is computed.
+/// Counted under another session name it stayed whole, so the computed part
+/// counted twice and the request was refused after its first chunk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires SKIPPY_DECISION_MODEL: a real split-capable causal GGUF"]
+async fn split_prompt_that_nearly_fills_the_context_is_served_with_kept_prefixes() -> Result<()> {
+    let mut config = model_config()?;
+    config.lane_count = 1;
+    config.ctx_size = 512;
+    let [first, last] = partition(&config)?;
+    let handle = terminal_with_sessions(last, None).await?;
+    let backend = source(first)?;
+    // More than the context less one 128-token chunk, twice: the second prompt
+    // also needs the cells the first one left as a kept prefix.
+    for word in ["red ", "blue "] {
+        let (status, response) = post_route(
+            backend.clone(),
+            "/v1/completions",
+            json!({
+                "model": config.model_id,
+                "prompt": word.repeat(440),
+                "max_tokens": 4,
+                "ignore_eos": true,
+                "temperature": 0
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let prompt = response["usage"]["prompt_tokens"]
+            .as_u64()
+            .context("prompt tokens")?;
+        assert!((390..500).contains(&prompt), "{response}");
+    }
+    handle.shutdown().await?;
+    Ok(())
+}
+
 // The stop buffer withholds the sole token until the final flush. A failed
 // flush must settle the completed work without reporting a successful stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

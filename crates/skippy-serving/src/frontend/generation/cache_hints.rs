@@ -415,6 +415,14 @@ impl InferenceCacheHints {
         }
     }
 
+    /// Labels for a prompt that later stages may cache but not read. A
+    /// request without a cache key has none.
+    pub(in crate::frontend) fn prompt_labels(&self, token_ids: &[i32]) -> Option<Vec<i32>> {
+        self.prompt_cache_key
+            .as_deref()
+            .map(|key| super::prompt_labels::prompt_labels(key, token_ids))
+    }
+
     /// Derive a cache namespace from the trusted scope and optional client cache key.
     /// A scoped request always has a namespace, even when the client supplies no key.
     pub(in crate::frontend) fn namespace(&self) -> Option<String> {

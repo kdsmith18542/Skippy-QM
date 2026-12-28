@@ -929,6 +929,11 @@ pub struct StageKvCacheConfig {
     /// What finished requests may keep resident in the KV pool for reuse.
     #[serde(default)]
     pub retention: StageKvRetention,
+    /// Drop and overwrite kept prefixes nobody used for this many seconds.
+    /// Unset keeps them until the pool needs the room. A model whose state
+    /// cannot be overwritten then keeps no prefixes at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_limit_secs: Option<NonZeroU64>,
     /// How durable captures of this model's prefixes are written to the L3
     /// disk tier. An unset policy uses the default record format; whether
     /// durable prefixes reach the L3 tier at all is decided when the cache

@@ -325,6 +325,24 @@ impl StageModel {
         })
     }
 
+    /// Overwrites what dropped sequences left in the attention cells and
+    /// returns how many cells that was. With `idle`, also what the last batches
+    /// left in the compute and output buffers. `None` when the engine cannot
+    /// promise that nothing was left.
+    ///
+    /// # Safety
+    /// The caller must serialize this with every other use of the model, and
+    /// `idle` promises that no session is running.
+    pub unsafe fn wipe_unused_state(&self, idle: bool) -> Option<u64> {
+        if !self.has_native_model() {
+            return None;
+        }
+        let mut wiped = 0;
+        // SAFETY: The caller serializes model access; the model and output are live.
+        unsafe { skippy_ffi::skippy_model_wipe_unused_state(self.inner.raw, idle, &mut wiped) }
+            .then_some(wiped)
+    }
+
     /// Keeps freed recurrent checkpoint buffers for later saves, up to
     /// `max_bytes`, and allocates all of them now. Returns the bytes
     /// then held for reuse: none for the dummy model or without recurrent memory.

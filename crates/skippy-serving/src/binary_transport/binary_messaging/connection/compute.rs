@@ -26,10 +26,10 @@ use crate::binary_transport::stage_execution::elapsed_ms;
 use crate::binary_transport::stage_execution::empty_activation_frame;
 use crate::binary_transport::stage_execution::input_activation_frame;
 use crate::binary_transport::stage_execution::stage_mask;
-use crate::binary_transport::stage_execution::token_sideband_or_fill;
 use crate::binary_transport::stage_execution::{
     is_decode_frame_batch_candidate, is_decode_step_frame,
 };
+use crate::binary_transport::stage_execution::{prompt_token_ids_withheld, token_sideband_or_fill};
 use crate::binary_transport::stage_output_activation_capacity;
 use crate::runtime_state::RuntimeSessionStats;
 use crate::stage_session::StageReservation;
@@ -131,6 +131,7 @@ fn prepare_binary_frame(
         output_activation_width,
         ..
     } = *context;
+    let kv = kv.filter(|_| !prompt_token_ids_withheld(&message));
     let mut token_ids = token_sideband_or_fill(&message)?;
     if message.state.token_ids_sealed() {
         // Only a stage that forwards the window sees it sealed.
@@ -282,7 +283,13 @@ fn execute_binary_frame(
     }
 
     let executable_prefill_start = prepared.executable_prefill_start;
-    let executable_token_ids = &prepared.token_ids[executable_prefill_start..];
+    // Labels name cached prompts; they are not in the model's vocabulary.
+    let unlabelled = message
+        .state
+        .token_ids_labelled()
+        .then(|| vec![0; prepared.token_ids.len()]);
+    let executable_token_ids =
+        &unlabelled.as_deref().unwrap_or(&prepared.token_ids)[executable_prefill_start..];
     let reservation = frame.admission.reserve(executable_token_ids.len())?;
     let input_decode_started = Instant::now();
     let input = suffix_activation_frame(
@@ -672,6 +679,7 @@ fn record_binary_frame_cache(
         restored_tokens,
         restored_prefill,
     } = frame;
+    let kv = kv.filter(|_| !prompt_token_ids_withheld(message));
     let accumulated_prefill_tokens = kv.and_then(|cache| {
         cache
             .split_prefill_tokens

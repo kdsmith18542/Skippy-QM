@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **22 headers** and **168 exported functions**.
+Current generated surface: **22 headers** and **169 exported functions**.
 
 ## Quick navigation
 
@@ -218,11 +218,12 @@ Current generated surface: **22 headers** and **168 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-state-h"><code>state.h</code><span>29 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-state-h"><code>state.h</code><span>30 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-model-memory-cache-capabilities"><code>skippy_model_memory_cache_capabilities</code></a>
         <a href="#skippy-fn-skippy-model-kv-pool-cells"><code>skippy_model_kv_pool_cells</code></a>
         <a href="#skippy-fn-skippy-model-shared-kv-usage"><code>skippy_model_shared_kv_usage</code></a>
+        <a href="#skippy-fn-skippy-model-wipe-unused-state"><code>skippy_model_wipe_unused_state</code></a>
         <a href="#skippy-fn-skippy-model-reserve-resident-checkpoints"><code>skippy_model_reserve_resident_checkpoints</code></a>
         <a href="#skippy-fn-skippy-export-state"><code>skippy_export_state</code></a>
         <a href="#skippy-fn-skippy-import-state"><code>skippy_import_state</code></a>
@@ -2098,6 +2099,18 @@ LLAMA_API bool skippy_model_shared_kv_usage(
          const struct skippy_model * model,
         uint64_t * used,
         uint64_t * total);
+```
+
+<a id="skippy-fn-skippy-model-wipe-unused-state"></a>
+#### `skippy_model_wipe_unused_state`
+
+Overwrites the attention state of every cell no sequence uses. Dropping a sequence frees its cells but leaves what it computed in them. With `idle`, which promises that no session is running, the compute and output buffers of the last batches are overwritten too. Returns false, and the caller must assume state was left, when the model keeps state in more than plain attention cells or a buffer cannot be zeroed. The caller must serialize this with every other use of the model.
+
+```cpp
+LLAMA_API bool skippy_model_wipe_unused_state(
+         struct skippy_model * model,
+        bool idle,
+        uint64_t * out_wiped_cells);
 ```
 
 <a id="skippy-fn-skippy-model-reserve-resident-checkpoints"></a>

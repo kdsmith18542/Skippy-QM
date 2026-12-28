@@ -56,7 +56,10 @@ impl KvStageIntegration {
         identity: &PrefillKvIdentity,
         tokens: &[i32],
     ) -> Result<()> {
-        runtime.restore_token_history(session_id, tokens)?;
+        let history = identity
+            .session_token_ids(tokens.len())
+            .ok_or_else(|| anyhow::anyhow!("rewarmed prefix extends beyond its token identity"))?;
+        runtime.restore_token_history(session_id, &history)?;
         let mut prefix = identity.clone();
         prefix.token_ids = tokens.to_vec();
         prefix.identity.token_count = tokens.len() as u64;
@@ -234,6 +237,7 @@ mod tests {
                 prefill_admission: Default::default(),
                 retention: Default::default(),
                 persistence: None,
+                idle_limit_secs: None,
             }),
             ..StageConfig::default()
         };

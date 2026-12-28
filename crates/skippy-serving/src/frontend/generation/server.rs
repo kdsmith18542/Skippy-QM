@@ -514,6 +514,7 @@ fn assemble_embedded_openai_backend(
     )?
     .map(Arc::new);
     if let Some(kv) = kv.as_ref() {
+        kv.start_idle_sweeps(&args.runtime)?;
         let mut attrs = lifecycle_attrs(&args.config);
         attrs.extend(
             kv.attrs()

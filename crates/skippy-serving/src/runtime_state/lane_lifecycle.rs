@@ -439,6 +439,7 @@ impl RuntimeState {
         let mut lane_discard_reason: Option<String> = None;
 
         if let Some(mut lane_session) = self.sessions.remove(session_id) {
+            self.cells_freed_at.get_or_insert_with(Instant::now);
             let lane_index = lane_session.index;
             // Always release the lane's native KV cells back to the
             // unified pool. The trim+preserve path kept the lane's cells
@@ -828,7 +829,23 @@ impl RuntimeState {
         session_id: &str,
         cache_seq_id: i32,
     ) -> Result<()> {
+        self.cells_freed_at.get_or_insert_with(Instant::now);
         self.active_session(session_id)?.drop_sequence(cache_seq_id)
+    }
+
+    /// Overwrite what ended sessions and dropped prefixes left behind; `None`
+    /// when the engine cannot. While a session runs its working buffers stay,
+    /// and `cells_freed_at` starts over so that a later call gets them.
+    pub(crate) fn wipe_unused_state(&mut self) -> Option<u64> {
+        let idle = self.sessions.is_empty();
+        self.cells_freed_at = (!idle).then(Instant::now);
+        #[cfg(test)]
+        if self.modelless_for_test {
+            return Some(0);
+        }
+        // SAFETY: `&mut self` holds the runtime lock every use of the model
+        // takes, and `idle` says whether a session is active.
+        unsafe { self.model.wipe_unused_state(idle) }
     }
 
     pub fn memory_used_cells(&mut self, session_id: &str) -> Result<u64> {

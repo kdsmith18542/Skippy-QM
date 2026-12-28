@@ -167,7 +167,7 @@ impl DraftRunner {
         if context_tokens.len() > 1 {
             let prefix = &context_tokens[..context_tokens.len() - 1];
             self.session
-                .prefill_chunk(prefix)
+                .prefill_chunked(prefix)
                 .context("prefill draft context")?;
             self.synced.record_reset(prefix);
         }
@@ -198,7 +198,7 @@ impl DraftRunner {
             return Ok(());
         }
         self.session
-            .prefill_chunk(delta)
+            .prefill_chunked(delta)
             .context("advance draft context")?;
         self.synced.record_extend(delta);
         Ok(())
@@ -548,6 +548,36 @@ mod tests {
         assert_eq!(&context[from..to], &[3, 4]);
     }
 
+    /// llama.cpp aborts the process on a batch over `n_batch`, so a context
+    /// longer than one batch must reach the draft model in parts, both from a
+    /// reset and as an extension. Run it like the test below.
+    #[test]
+    #[ignore = "requires SKIPPY_DRAFT_SYNC_TEST_MODEL; run explicitly with --ignored"]
+    fn a_context_longer_than_one_batch_syncs_with_a_real_model() -> Result<()> {
+        skippy_runtime::test_support::require_native_runtime();
+        let model_path = std::env::var_os(DRAFT_SYNC_TEST_MODEL)
+            .ok_or_else(|| anyhow!("{DRAFT_SYNC_TEST_MODEL} is required for this ignored test"))?;
+        let config = StageConfig {
+            ctx_size: 8192,
+            n_gpu_layers: 0,
+            mmap: Some(true),
+            ..StageConfig::default()
+        };
+        let speculative = SpeculativeDecodeConfig::default();
+        let mut runner =
+            DraftRunner::open(Path::new(&model_path), &config, Some(0), 4, &speculative)?;
+        let batch = runner.session.batch_size()?;
+        let context = (0..batch as i32 * 2 + 200)
+            .map(|at| 100 + at % 700)
+            .collect::<Vec<_>>();
+
+        runner.sync_to_context(&context[..batch + 100])?;
+        runner.sync_to_context(&context)?;
+        assert_eq!(runner.synced.tokens.len(), context.len() - 1);
+        assert_eq!(runner.propose(context[context.len() - 1], 3)?.len(), 3);
+        Ok(())
+    }
+
     /// Exercises the real StageSession KV path that the bookkeeping tests
     /// above model. Run with a small GGUF draft model, for example:
     ///
@@ -560,6 +590,7 @@ mod tests {
     #[test]
     #[ignore = "requires SKIPPY_DRAFT_SYNC_TEST_MODEL; run explicitly with --ignored"]
     fn incremental_sync_matches_fresh_reset_with_a_real_model() -> Result<()> {
+        skippy_runtime::test_support::require_native_runtime();
         let model_path = std::env::var_os(DRAFT_SYNC_TEST_MODEL)
             .ok_or_else(|| anyhow!("{DRAFT_SYNC_TEST_MODEL} is required for this ignored test"))?;
         let config = StageConfig {

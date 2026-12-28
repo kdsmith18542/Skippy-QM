@@ -221,6 +221,7 @@ mod tests {
                 prefill_admission: Default::default(),
                 retention: Default::default(),
                 persistence: None,
+                idle_limit_secs: None,
             }),
             native_mtp_enabled: true,
             load_mode: LoadMode::RuntimeSlice,

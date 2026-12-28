@@ -1003,6 +1003,7 @@ fn decode_headroom_evicts_idle_prefixes_without_recording_prompt_end_checkpoint(
             prefill_admission: Default::default(),
             retention: Default::default(),
             persistence: None,
+            idle_limit_secs: None,
         }),
         ..StageConfig::default()
     };
@@ -1124,6 +1125,7 @@ fn tight_pool_headroom_fixture() -> (StageConfig, Arc<KvStageIntegration>) {
             prefill_admission: Default::default(),
             retention: Default::default(),
             persistence: None,
+            idle_limit_secs: None,
         }),
         ..StageConfig::default()
     };

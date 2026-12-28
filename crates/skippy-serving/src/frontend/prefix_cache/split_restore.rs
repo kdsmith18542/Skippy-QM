@@ -50,13 +50,14 @@ impl StageOpenAiBackend {
         restore_stats.kv_imported_pages += 1;
         restore_stats.kv_imported_tokens += restored_tokens as i64;
         restore_stats.kv_hit_stage_mask |= openai_stage_mask(request.config.stage_index);
-        let restore = embedded_prefix_cache_message(
+        let mut restore = embedded_prefix_cache_message(
             WireMessageKind::TryRestorePrefill,
             &prefill_tokens[..restored_tokens],
             request.ids.request_id,
             request.ids.session_id,
             request.ids.request_class(),
         )?;
+        request.hide_prompt_token_ids(&mut restore, true);
         write_stage_message_conditioned(
             &mut *downstream,
             &restore,

@@ -111,6 +111,8 @@ pub struct RuntimeState {
     /// Verifiable inference receipts, when the operator turned them on.
     receipts: Option<Arc<crate::receipts::StageReceipts>>,
     prefix_captures: VecDeque<resident_prefix::PrefixCaptureJob>,
+    /// When cells were first freed since the last overwrite of free cells.
+    pub(crate) cells_freed_at: Option<std::time::Instant>,
     /// The next capture's place in the order captures were offered.
     prefix_capture_order: u64,
     /// Restores finished since the step planner last read their timings.
@@ -350,6 +352,7 @@ impl RuntimeState {
             receipt_turns: receipt_turns::ReceiptTurns::default(),
             receipts: None,
             prefix_captures: VecDeque::new(),
+            cells_freed_at: None,
             prefix_capture_order: 0,
             restore_samples: VecDeque::new(),
             session_resident_prefixes: BTreeMap::new(),
@@ -529,6 +532,7 @@ fn runtime_from_loaded_model(
         receipt_turns: receipt_turns::ReceiptTurns::default(),
         receipts: None,
         prefix_captures: VecDeque::new(),
+        cells_freed_at: None,
         prefix_capture_order: 0,
         restore_samples: VecDeque::new(),
         session_resident_prefixes: BTreeMap::new(),

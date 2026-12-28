@@ -668,6 +668,25 @@ mod tests {
     }
 
     #[test]
+    fn labelled_token_ids_round_trip_marked() {
+        let frame = multipart_activation_frame(1);
+        let mut message = activation_message(&frame, crate::StageActivationCodec::RawF32V1);
+        assert!(!message.state.token_ids_labelled());
+        message.state.current_token = 13;
+        let labels: Vec<i32> = (0..message.tokens.len() as i32)
+            .map(|i| i32::MAX - i)
+            .collect();
+        message.label_token_ids(&labels);
+
+        let mut bytes = Vec::new();
+        write_stage_message(&mut bytes, &message).unwrap();
+        let decoded = read_stage_message(Cursor::new(bytes), 2).unwrap();
+        assert!(decoded.state.token_ids_labelled());
+        assert_eq!(decoded.tokens, labels);
+        assert_eq!(decoded.state.current_token, 0);
+    }
+
+    #[test]
     fn stage_message_round_trips_every_activation_codec_with_typed_parts() {
         let frame = multipart_activation_frame(2);
         let i32_part = frame.desc.parts[1];
