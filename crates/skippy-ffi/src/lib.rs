@@ -169,9 +169,9 @@ pub use runtime::{
 pub use runtime::skippy_abi_features;
 
 #[cfg(not(feature = "dynamic-runtime"))]
-pub use bindings::skippy::skippy_model_shared_kv_usage;
+pub use bindings::skippy::{skippy_model_shared_kv_usage, skippy_model_wipe_unused_state};
 #[cfg(feature = "dynamic-runtime")]
-pub use dynamic::skippy_model_shared_kv_usage;
+pub use dynamic::{skippy_model_shared_kv_usage, skippy_model_wipe_unused_state};
 
 #[cfg(feature = "dynamic-runtime")]
 pub use dynamic::{

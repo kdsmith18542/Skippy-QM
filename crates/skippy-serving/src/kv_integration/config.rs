@@ -355,7 +355,6 @@ impl KvStageIntegration {
         let Some(payload) = effective_cache_payload(admitted) else {
             return Ok(None);
         };
-        let payload_selection_reason = "loaded_graph_and_memory";
         let dense_without_recurrent = admitted.resident && !admitted.resident_checkpoint;
         // Model resolution and package admission own content verification.
         // Reuse their identity instead of reopening model files in the cache.
@@ -471,7 +470,7 @@ impl KvStageIntegration {
         let integration = Self {
             mode,
             payload,
-            payload_selection_reason,
+            payload_selection_reason: "loaded_graph_and_memory",
             loaded_state_kind: model_state_kind,
             loaded_memory_cache: memory_cache,
             durable_payload,
@@ -485,6 +484,7 @@ impl KvStageIntegration {
             inflight_records,
             resident_config,
             retention: cache_config.retention,
+            idle: super::idle::IdleLimit::from_cache(&cache_config),
             // A flush needs somewhere to flush to: the policy is inert
             // without a disk tier.
             shutdown_flush_limits: l3
@@ -1157,6 +1157,7 @@ pub(super) fn effective_cache_config(config: &StageConfig) -> Option<StageKvCach
         prefill_admission: Default::default(),
         retention: Default::default(),
         persistence: None,
+        idle_limit_secs: None,
     })
 }
 
@@ -1876,6 +1877,7 @@ mod tests {
             prefill_admission: Default::default(),
             retention: Default::default(),
             persistence: None,
+            idle_limit_secs: None,
         });
         config
     }
@@ -1915,6 +1917,7 @@ mod reserved_admission_harness {
                 prefill_admission: Default::default(),
                 retention: Default::default(),
                 persistence: None,
+                idle_limit_secs: None,
             }),
             ..StageConfig::default()
         }

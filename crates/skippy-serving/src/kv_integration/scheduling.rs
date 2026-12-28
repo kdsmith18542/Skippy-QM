@@ -127,6 +127,7 @@ mod tests {
                 prefill_admission: admission,
                 retention: Default::default(),
                 persistence: None,
+                idle_limit_secs: None,
             }),
             ..StageConfig::default()
         };

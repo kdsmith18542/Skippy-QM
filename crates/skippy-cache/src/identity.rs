@@ -1086,6 +1086,7 @@ mod identity_stability_tests {
                 prefill_admission: Default::default(),
                 retention: Default::default(),
                 persistence: None,
+                idle_limit_secs: None,
             }),
             ..native.clone()
         };

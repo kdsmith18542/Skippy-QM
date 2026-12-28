@@ -25,6 +25,7 @@ fn config(capacity: u32) -> StageConfig {
             prefill_admission: Default::default(),
             retention: Default::default(),
             persistence: None,
+            idle_limit_secs: None,
         }),
         ..StageConfig::default()
     }

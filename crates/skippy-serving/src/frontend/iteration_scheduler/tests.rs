@@ -1761,6 +1761,7 @@ fn flush_integration(
                 shutdown_flush: bounded_shutdown_flush(1 << 30, 5_000),
                 ..Default::default()
             }),
+            idle_limit_secs: None,
         }),
         ..StageConfig::default()
     };
@@ -2115,6 +2116,7 @@ fn begin_shutdown_bounds_runtime_lock_wait_to_deadline() {
                 shutdown_flush: bounded_shutdown_flush(1 << 20, 30),
                 ..Default::default()
             }),
+            idle_limit_secs: None,
         }),
         ..StageConfig::default()
     };

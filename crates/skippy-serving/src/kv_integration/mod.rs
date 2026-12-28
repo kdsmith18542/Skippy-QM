@@ -38,6 +38,7 @@ pub(crate) use exact_state::{
     CaptureAdmission, ExactStateAdmissionBudget, ExactStateKvExport, SessionEndCapture,
 };
 mod identity;
+mod idle;
 mod l2_serving;
 mod l3_eviction;
 pub mod lifecycle;
@@ -206,6 +207,8 @@ pub struct KvStageIntegration {
     pub(crate) resident_config: ResidentCacheConfig,
     /// What finished requests may keep resident beyond the active sessions.
     pub(crate) retention: StageKvRetention,
+    /// How long an unused prefix stays, and which were used since when.
+    pub(crate) idle: Option<Arc<idle::IdleLimit>>,
     /// Budget and deadline of the shutdown flush; `None` when it is off.
     pub(crate) shutdown_flush_limits: Option<resident_offload::FlushLimits>,
     /// When the stop in progress must be over, set once the scheduler's

@@ -1185,6 +1185,7 @@ pub(in crate::binary_transport) fn prefix_cache_test_config() -> StageConfig {
             prefill_admission: Default::default(),
             retention: Default::default(),
             persistence: None,
+            idle_limit_secs: None,
         }),
         native_mtp_enabled: true,
         load_mode: LoadMode::RuntimeSlice,
