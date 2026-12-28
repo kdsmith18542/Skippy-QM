@@ -5,28 +5,29 @@ Subject: [PATCH] skippy: overwrite the state that ended work leaves behind
 
 Dropping a sequence frees its cells but leaves the keys and values it computed
 in them until another prompt reuses the cells, and the last batches stay in the
-compute and output buffers. skippy_model_wipe_unused_state zeroes them, for
-models whose whole state is plain attention cells, and reports failure for any
-other so that a caller never takes state for forgotten. Token lists are zeroed
-as they are dropped.
+compute and output buffers and in the work buffers of the Vulkan backend.
+skippy_model_wipe_unused_state zeroes them, for models whose whole state is
+plain attention cells, and reports failure for any other so that a caller never
+takes state for forgotten. Token lists are zeroed as they are dropped.
 ---
- ggml/include/ggml-alloc.h      |  4 +++
- ggml/include/ggml-backend.h    |  2 ++
- ggml/src/ggml-alloc.c          | 14 +++++++++
- ggml/src/ggml-backend.cpp      |  5 +++
- ggml/src/ggml-cpu/ggml-cpu.cpp | 12 ++++++++
- include/skippy/state.h         | 15 +++++++++
- src/llama-batch.cpp            | 15 +++++++++
- src/llama-batch.h              |  3 ++
- src/llama-context.cpp          | 47 ++++++++++++++++++++++++++++
- src/llama-context.h            |  4 +++
- src/llama-kv-cache.cpp         | 49 +++++++++++++++++++++++++++++
- src/llama-kv-cache.h           |  5 +++
- src/skippy/resident_prefix.cpp |  1 +
- src/skippy/runtime_support.h   |  5 +++
- src/skippy/session.cpp         |  1 +
- src/skippy/state_memory.cpp    | 56 ++++++++++++++++++++++++++++++++++
- 16 files changed, 238 insertions(+)
+ ggml/include/ggml-alloc.h            |  4 ++
+ ggml/include/ggml-backend.h          |  2 +
+ ggml/src/ggml-alloc.c                | 14 +++++++
+ ggml/src/ggml-backend.cpp            |  5 +++
+ ggml/src/ggml-cpu/ggml-cpu.cpp       | 12 ++++++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 23 ++++++++++++
+ include/skippy/state.h               | 15 ++++++++
+ src/llama-batch.cpp                  | 15 ++++++++
+ src/llama-batch.h                    |  3 ++
+ src/llama-context.cpp                | 48 ++++++++++++++++++++++++
+ src/llama-context.h                  |  4 ++
+ src/llama-kv-cache.cpp               | 49 ++++++++++++++++++++++++
+ src/llama-kv-cache.h                 |  5 +++
+ src/skippy/resident_prefix.cpp       |  1 +
+ src/skippy/runtime_support.h         |  5 +++
+ src/skippy/session.cpp               |  1 +
+ src/skippy/state_memory.cpp          | 56 ++++++++++++++++++++++++++++
+ 17 files changed, 262 insertions(+)
 
 diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
 index 81cce2e2a..c38b6b6c7 100644
@@ -121,6 +122,47 @@ index b98948e14..0024864f9 100644
      if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
          ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
          return (void *)fct;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b9ce466ee..22edd4a54 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -17592,6 +17592,25 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
+     return devices[device];
+ }
+ 
++// Zero what finished graphs left in the buffers this backend keeps for later ones.
++static void ggml_backend_vk_wipe_work_data(ggml_backend_t backend) {
++    GGML_ASSERT(ggml_backend_is_vk(backend));
++    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
++    ggml_vk_synchronize(ctx);
++    // the staging buffer of the device is shared with other backends on it
++    std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
++    for (vk_buffer * buf : { &ctx->prealloc_x, &ctx->prealloc_y, &ctx->prealloc_split_k, &ctx->prealloc_add_rms_partials,
++                             &ctx->sync_staging, &ctx->device->sync_staging }) {
++        if (*buf != nullptr && (*buf)->size > 0) {
++            ggml_vk_buffer_memset(*buf, 0, 0, (*buf)->size);
++        }
++    }
++    // the next graph converts its inputs again instead of trusting the last ones
++    ctx->prealloc_y_last_pipeline_used = nullptr;
++    ctx->prealloc_y_last_tensor_used = nullptr;
++    ctx->prealloc_y_last_k_padded = false;
++}
++
+ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     UNUSED(reg);
+ #if !defined(_WIN32)
+@@ -17605,6 +17624,10 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+         return (void *) ggml_backend_vk_comm_allreduce_tensor;
+     }
+ #endif
++    if (strcmp(name, "ggml_backend_wipe_work_data") == 0) {
++        void (*fct)(ggml_backend_t) = ggml_backend_vk_wipe_work_data;
++        return (void *) fct;
++    }
+     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
+         return (void *) ggml_backend_vk_fusion_get;
+     }
 diff --git a/include/skippy/state.h b/include/skippy/state.h
 index a60b53de5..0179273b9 100644
 --- a/include/skippy/state.h
@@ -188,7 +230,7 @@ index db9f3e30a..6cec548c2 100644
  
      uint32_t get_n_tokens()  const;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index e1e3db454..d82ae98c0 100644
+index e1e3db454..d9c019edb 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -20,6 +20,11 @@
@@ -203,15 +245,16 @@ index e1e3db454..d82ae98c0 100644
  #include <algorithm>
  #include <atomic>
  #include <cinttypes>
-@@ -1073,6 +1078,48 @@ llama_synchronized_outputs llama_context::synchronize_outputs() {
+@@ -1073,6 +1078,49 @@ llama_synchronized_outputs llama_context::synchronize_outputs() {
      return llama_synchronized_outputs(*this);
  }
  
 +// Zeroes a buffer. Host pages are handed back to the kernel where that makes them read as zeros,
-+// since a compute buffer is mostly never touched and writing it would map all of it.
++// since a compute buffer is mostly never touched and writing it would map all of it. Memory a device
++// driver allocated for the host keeps its contents then, although the call succeeds.
 +static void wipe_buffer(ggml_backend_buffer_t buffer) {
 +#if defined(__linux__)
-+    if (ggml_backend_buffer_is_host(buffer)) {
++    if (ggml_backend_buffer_get_type(buffer) == ggml_backend_cpu_buffer_type()) {
 +        const uintptr_t page  = (uintptr_t) sysconf(_SC_PAGESIZE);
 +        const uintptr_t begin = (uintptr_t) ggml_backend_buffer_get_base(buffer);
 +        const uintptr_t end   = begin + ggml_backend_buffer_get_size(buffer);
