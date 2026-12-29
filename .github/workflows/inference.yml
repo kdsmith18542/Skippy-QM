@@ -42,8 +42,9 @@ jobs:
     # running after a skipped need, and GitHub then drops its outputs from the
     # qualification strategy matrix, which skips every configuration.
     if: >-
-      github.event_name != 'pull_request_target' ||
-      github.event.pull_request.head.repo.id == github.event.repository.id
+      github.repository == 'Mesh-LLM/skippy' &&
+      (github.event_name != 'pull_request_target' ||
+       github.event.pull_request.head.repo.id == github.event.repository.id)
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
@@ -73,6 +74,7 @@ jobs:
     # Forks wait for the approved-fork controller, not this ungated target event.
     if: >-
       always() && !cancelled() &&
+      github.repository == 'Mesh-LLM/skippy' &&
       (github.event_name != 'pull_request_target' ||
         (github.event.pull_request.head.repo.id == github.event.repository.id &&
           needs.route.result == 'success' && needs.route.outputs.required == 'true'))
@@ -113,6 +115,7 @@ jobs:
   qualification:
     name: qualification (${{ matrix.id }})
     needs: plan
+    if: github.repository == 'Mesh-LLM/skippy'
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -215,7 +218,7 @@ jobs:
             just inference-publish-nightly target/ci-evidence/nightly-inference
   summary:
     needs: [route, plan, qualification, nightly_publish]
-    if: always() && (github.event_name != 'pull_request_target' || needs.route.result != 'skipped')
+    if: always() && github.repository == 'Mesh-LLM/skippy' && (github.event_name != 'pull_request_target' || needs.route.result != 'skipped')
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
@@ -285,7 +288,7 @@ jobs:
 
   report:
     needs: [plan, qualification, summary]
-    if: always() && github.event_name == 'pull_request_target' && needs.plan.result == 'success'
+    if: always() && github.repository == 'Mesh-LLM/skippy' && github.event_name == 'pull_request_target' && needs.plan.result == 'success'
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:

@@ -84,7 +84,9 @@ test('unfiltered protected routing gates PR hardware and preserves manual, night
   const fork = { ...pr, event: { pull_request: { head: { repo: { id: 43 } } }, repository: { id: 42 } } };
   assert.equal(plans(fork, need('success', 'true'), () => true, () => false), false);
   for (const event_name of ['schedule', 'workflow_dispatch', 'workflow_run', 'workflow_call']) {
-    assert.equal(plans({ event_name }, need('skipped', ''), () => true, () => false), true);
-    assert.equal(plans({ event_name }, need('skipped', ''), () => true, () => true), false);
+    assert.equal(plans({ event_name, repository: 'Mesh-LLM/skippy' }, need('skipped', ''), () => true, () => false), true);
+    assert.equal(plans({ event_name, repository: 'Mesh-LLM/skippy' }, need('skipped', ''), () => true, () => true), false);
+    // A fork holds no qualification hardware: no event admits it.
+    assert.equal(plans({ event_name, repository: 'Elsewhere/skippy' }, need('skipped', ''), () => true, () => false), false);
   }
 });
