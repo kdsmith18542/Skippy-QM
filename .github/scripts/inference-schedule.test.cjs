@@ -97,7 +97,7 @@ test('PR summary requires successful admission and matrix; skipped plans cannot 
 });
 
 test('ungated fork target events cannot publish a failing qualification status before approval', () => {
-  assert.match(summary, /if: always\(\) && \(github.event_name != 'pull_request_target' \|\| needs.route.result != 'skipped'\)/);
+  assert.match(summary, /if: always\(\) && github\.repository == 'Mesh-LLM\/skippy' && \(github\.event_name != 'pull_request_target' \|\| needs\.route\.result != 'skipped'\)/);
 });
 
 
