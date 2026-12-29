@@ -32,6 +32,11 @@ pub(crate) struct IdleLimit {
     marks: Mutex<VecDeque<Mark>>,
 }
 
+/// How often to look for state unused for `limit`: it goes at most this late.
+pub(crate) fn sweep_interval(limit: Duration) -> Duration {
+    (limit / 4).min(Duration::from_secs(30))
+}
+
 impl IdleLimit {
     pub(super) fn from_cache(cache: &StageKvCacheConfig) -> Option<Arc<Self>> {
         let limit = Duration::from_secs(cache.idle_limit_secs?.get());
@@ -42,7 +47,7 @@ impl IdleLimit {
     }
 
     fn sweep_interval(&self) -> Duration {
-        (self.limit / 4).min(Duration::from_secs(30))
+        sweep_interval(self.limit)
     }
 
     /// Note this sweep and return the newest one at least the limit ago:

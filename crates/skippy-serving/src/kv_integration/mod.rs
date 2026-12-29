@@ -39,6 +39,7 @@ pub(crate) use exact_state::{
 };
 mod identity;
 mod idle;
+pub(crate) use idle::sweep_interval as idle_sweep_interval;
 mod l2_serving;
 mod l3_eviction;
 pub mod lifecycle;
