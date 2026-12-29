@@ -11,13 +11,14 @@ use skippy_inference_api::ModelId;
 use tokio::sync::oneshot;
 
 use crate::{
+    chosen_backend::ChosenGpuBackend,
     cli::{ServeCommandArgs, ServeOpenAiArgs},
     conversion::local_openai_options,
     serve::{default_public_bind_addr, readiness_addr, run_prompt},
     serve_settings::ServeSettings,
 };
 
-pub async fn run(args: ServeCommandArgs) -> Result<()> {
+pub async fn run(args: ServeCommandArgs, gpu: ChosenGpuBackend) -> Result<()> {
     let bind = args
         .public
         .bind_addr
@@ -33,6 +34,7 @@ pub async fn run(args: ServeCommandArgs) -> Result<()> {
             .into_iter()
             .map(|model| {
                 let id = model.id().to_owned();
+                gpu.require_device(&model.options.config)?;
                 let (_, request) = model
                     .options
                     .into_request()
