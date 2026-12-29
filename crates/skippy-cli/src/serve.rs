@@ -20,6 +20,7 @@ use skippy_commands::console::{self, OutputMode};
 use tokio::{process::Command, sync::oneshot, task::JoinHandle};
 
 use crate::{
+    chosen_backend::ChosenGpuBackend,
     cli::{ServeBinaryArgs, ServeCommandArgs, ServeOpenAiArgs, StageTransport},
     conversion, shutdown_signal,
 };
@@ -31,6 +32,7 @@ pub(crate) fn default_public_bind_addr() -> SocketAddr {
 pub async fn run(
     mut args: ServeCommandArgs,
     prepare_native: impl Future<Output = Result<()>>,
+    gpu: ChosenGpuBackend,
 ) -> Result<()> {
     validate(&args)?;
     if !args.local_models.is_empty() {
@@ -50,7 +52,7 @@ pub async fn run(
         if has_onnx {
             return crate::onnx::serve(args).await;
         }
-        return crate::multi_model::run(args).await;
+        return crate::multi_model::run(args, gpu).await;
     }
     crate::model_source::resolve(&mut args.public).await?;
     if let Some(speech) = crate::speech::detect(&args)? {
@@ -61,8 +63,8 @@ pub async fn run(
     }
     prepare_native.await?;
     match args.stage_transport {
-        Some(StageTransport::Binary) => serve_binary_stage(args).await,
-        None => serve_public(args).await,
+        Some(StageTransport::Binary) => serve_binary_stage(args, &gpu).await,
+        None => serve_public(args, &gpu).await,
     }
 }
 
@@ -112,7 +114,7 @@ fn validate_public_settings(args: &ServeOpenAiArgs) -> Result<()> {
     args.settings.apply_stage(&mut stage)
 }
 
-async fn serve_public(args: ServeCommandArgs) -> Result<()> {
+async fn serve_public(args: ServeCommandArgs, gpu: &ChosenGpuBackend) -> Result<()> {
     let bind_addr = args
         .public
         .bind_addr
@@ -141,6 +143,7 @@ async fn serve_public(args: ServeCommandArgs) -> Result<()> {
             &options.tuning,
         ));
     }
+    gpu.require_device(&options.config)?;
     if let Some(residency) = residency {
         return crate::residency::serve(options, residency, draft).await;
     }
@@ -174,7 +177,7 @@ async fn serve_public(args: ServeCommandArgs) -> Result<()> {
     .await
 }
 
-async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
+async fn serve_binary_stage(mut args: ServeCommandArgs, gpu: &ChosenGpuBackend) -> Result<()> {
     apply_public_frontend_tuning(&args.public, &mut args.stage);
     args.stage.settings = args.public.settings.clone();
     let startup_timeout = Duration::from_secs(args.public.startup_timeout_secs.max(1));
@@ -253,6 +256,7 @@ async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
             &options.tuning,
         ));
     }
+    gpu.require_device(&options.config)?;
     options.l3_manager = disk_cache.and_then(skippy_api::serving::LocalDiskCacheOptions::acquire);
     let _admin = crate::kv_cache::start_admin(options.l3_manager.as_ref()).await?;
     let Some(openai) = options.openai.as_ref() else {
@@ -834,7 +838,9 @@ mod tests {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve");
         };
-        let error = serve_binary_stage(*args).await.unwrap_err();
+        let error = serve_binary_stage(*args, &ChosenGpuBackend::default())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("load stage config"), "{error:#}");
     }
 }

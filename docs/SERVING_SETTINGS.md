@@ -678,7 +678,7 @@ and Responses) or the legacy `reasoning_budget_tokens`, `thinking_budget_tokens`
 | `--runtime-bundle` | `runtime_bundle` | See `skippy serve --help` for values and defaults. |
 | `--runtime-cache` | `runtime_cache` | See `skippy serve --help` for values and defaults. |
 | `--runtime-release` | `runtime_release` | See `skippy serve --help` for values and defaults. |
-| `--runtime-selection` | `runtime_selection` | See `skippy serve --help` for values and defaults. |
+| `--runtime-selection` | `runtime_selection` | Runtime backend or exact artifact ID. `skippy serve` stops if a GPU backend named here finds no GPU, unless `--n-gpu-layers` is 0 or `--device` names a device |
 
 ### [diagnostics]
 

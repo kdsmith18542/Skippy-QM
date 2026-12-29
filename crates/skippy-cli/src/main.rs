@@ -1,3 +1,4 @@
+mod chosen_backend;
 mod cli;
 mod conversion;
 mod disk_cache;
@@ -191,7 +192,8 @@ async fn run_command(cli: Cli, native_logs: Arc<native_logging::NativeDiagnostic
                 }
                 Ok(())
             };
-            let served = serve::run(*args, prepare_native).await;
+            let gpu = chosen_backend::ChosenGpuBackend::from_options(&native_options)?;
+            let served = serve::run(*args, prepare_native, gpu).await;
             skippy_serving::telemetry::finish_process_telemetry();
             served
         }
