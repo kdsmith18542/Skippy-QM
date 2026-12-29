@@ -91,6 +91,7 @@ concurrency:
   queue: max
 jobs:
   measure:
+    if: github.repository == 'Mesh-LLM/skippy'
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
     timeout-minutes: 360
     env:
