@@ -21,6 +21,7 @@ use crate::frontend::generation::ensure_generation_concurrency_fits_lanes;
 use crate::frontend::generation::generation_admission_lane_count;
 use crate::frontend::generation::open_draft_runner;
 use crate::frontend::generation::prewarm_generation_sessions;
+use crate::frontend::generation::start_draft_sweeps;
 use crate::frontend::iteration_scheduler::{IterationScheduler, StageShutdown};
 use crate::frontend::native_mtp::apply_native_mtp_draft_cap;
 use crate::frontend::prefill::PrefillChunkPolicy;
@@ -506,6 +507,9 @@ fn assemble_embedded_openai_backend(
     model_id: String,
     mode: InferenceBackendMode,
 ) -> Result<EmbeddedOpenAiBackend> {
+    if let Some(draft) = draft.as_ref() {
+        start_draft_sweeps(draft)?;
+    }
     let kv = KvStageIntegration::from_runtime_with_l3_manager(
         &args.config,
         &args.runtime,

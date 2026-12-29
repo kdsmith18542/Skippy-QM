@@ -17,6 +17,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+mod kept;
+pub(in crate::frontend) use kept::start_draft_sweeps;
+
 fn map_split_mode(mode: skippy_protocol::SplitMode) -> skippy_runtime::SplitMode {
     match mode {
         skippy_protocol::SplitMode::Auto => skippy_runtime::SplitMode::Auto,
@@ -38,6 +41,7 @@ pub(in crate::frontend) struct DraftRunner {
     /// fallback proposals can advance incrementally instead of re-prefilling
     /// the whole context on every call.
     synced: DraftSyncState,
+    kept: kept::KeptReply,
 }
 
 /// What a sync to a given context requires of the draft session. Split out
@@ -73,14 +77,18 @@ impl DraftSyncState {
         context_tokens.len().saturating_sub(1)
     }
 
+    /// How many tokens of the context's prefix the session already holds.
+    fn shared_len(&self, context_tokens: &[i32]) -> usize {
+        self.tokens
+            .iter()
+            .zip(&context_tokens[..Self::target_len(context_tokens)])
+            .take_while(|(held, wanted)| held == wanted)
+            .count()
+    }
+
     pub(in crate::frontend) fn plan(&self, context_tokens: &[i32]) -> DraftSyncPlan {
         let target = &context_tokens[..Self::target_len(context_tokens)];
-        let keep = self
-            .tokens
-            .iter()
-            .zip(target)
-            .take_while(|(held, wanted)| held == wanted)
-            .count();
+        let keep = self.shared_len(context_tokens);
         if keep == 0 {
             return DraftSyncPlan::Reset;
         }
@@ -97,6 +105,11 @@ impl DraftSyncState {
             from: self.tokens.len(),
             to: target.len(),
         }
+    }
+
+    /// Frees the token list too, so that it is overwritten where freed memory is.
+    fn forget(&mut self) {
+        self.tokens = Vec::new();
     }
 
     fn record_extend(&mut self, delta: &[i32]) {
@@ -152,26 +165,24 @@ impl DraftRunner {
         )
         .with_context(|| format!("open draft model {}", path.display()))?;
         let session = model.create_session().context("create draft session")?;
+        let kept = kept::KeptReply::new(config, || {
+            // SAFETY: Nothing else uses the model yet, and its session is empty.
+            unsafe { model.wipe_unused_state(true) }.is_some()
+        });
         Ok(Self {
             path: path.to_path_buf(),
             window,
             session,
             _model: model,
             synced: DraftSyncState::default(),
+            kept,
         })
     }
 
     pub(in crate::frontend) fn reset_to_context(&mut self, context_tokens: &[i32]) -> Result<()> {
         self.session.reset().context("reset draft session")?;
         self.synced.record_reset(&[]);
-        if context_tokens.len() > 1 {
-            let prefix = &context_tokens[..context_tokens.len() - 1];
-            self.session
-                .prefill_chunked(prefix)
-                .context("prefill draft context")?;
-            self.synced.record_reset(prefix);
-        }
-        Ok(())
+        self.extend(&context_tokens[..DraftSyncState::target_len(context_tokens)])
     }
 
     /// Brings the draft session to `context_tokens`: all but the last token
@@ -197,9 +208,12 @@ impl DraftRunner {
         if delta.is_empty() {
             return Ok(());
         }
-        self.session
-            .prefill_chunked(delta)
-            .context("advance draft context")?;
+        self.kept.touch();
+        if let Err(error) = self.session.prefill_chunked(delta) {
+            // Part of the delta may be in the session.
+            self.kept.distrust();
+            return Err(error).context("advance draft context");
+        }
         self.synced.record_extend(delta);
         Ok(())
     }
@@ -210,6 +224,7 @@ impl DraftRunner {
         max_tokens: usize,
     ) -> Result<Vec<i32>> {
         let mut tokens = Vec::with_capacity(max_tokens);
+        self.kept.touch();
         for _ in 0..max_tokens {
             // Record after the step succeeds: a failed decode must not leave
             // the state claiming a token the session does not hold.
@@ -217,6 +232,7 @@ impl DraftRunner {
             current = self
                 .session
                 .decode_step(current)
+                .inspect_err(|_| self.kept.distrust())
                 .context("draft decode step")?;
             self.synced.record_proposal_step(stepped_from);
             tokens.push(current);

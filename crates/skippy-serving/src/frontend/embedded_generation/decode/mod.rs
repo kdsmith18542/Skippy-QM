@@ -297,8 +297,13 @@ impl<'a> DraftDecode<'a> {
                 let mut draft = draft
                     .lock()
                     .map_err(|_| InferenceError::backend("draft model lock poisoned"))?;
-                draft
-                    .reset_to_context(context_tokens)
+                // Without a prompt cache nothing is kept between requests.
+                let namespace = backend
+                    .kv
+                    .as_ref()
+                    .and_then(|_| request.ids.cache.namespace());
+                let reused = draft
+                    .start_reply(namespace.as_deref(), context_tokens)
                     .map_err(openai_backend_error)?;
                 speculative_stats.draft_reset_ms += draft_reset_timer.elapsed_ms();
                 let mut attrs = backend.openai_attrs(request.ids);
@@ -310,6 +315,7 @@ impl<'a> DraftDecode<'a> {
                     "llama_stage.speculative_window".to_string(),
                     json!(draft.window),
                 );
+                attrs.insert("llama_stage.draft_reused_tokens".to_string(), json!(reused));
                 attrs.insert(
                     "llama_stage.adaptive_speculative_window".to_string(),
                     json!(request.adaptive_speculative_window),
