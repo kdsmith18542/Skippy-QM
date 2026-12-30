@@ -10,6 +10,44 @@ use skippy_runtime::{
 // metadata document reaches the real configure path.
 const WARMUP_SAMPLING_METADATA: &str = r#"{"grammar":""}"#;
 
+fn build_decode_warmup_requests<'a>(
+    lanes: &'a mut [(RuntimeLaneSession, bool)],
+    token_ids: &'a [i32],
+    input_frame: Option<&'a ActivationFrame>,
+    terminal: bool,
+    warmup_sampling: &'a SamplingConfig,
+) -> Vec<IterationBatchRequest<'a>> {
+    let mut requests = Vec::with_capacity(lanes.len());
+    for (lane, _) in lanes.iter_mut() {
+        // Real requests configure chat sampling through the frontend before
+        // their first iteration; that configuration is what attaches the
+        // backend sampler and grows the reservation.
+        if terminal
+            && let Err(error) = lane.session.configure_chat_sampling(
+                WARMUP_SAMPLING_METADATA,
+                0,
+                Some(warmup_sampling),
+            )
+        {
+            tracing::warn!(?error, "serving warmup could not configure chat sampling");
+        }
+        requests.push(IterationBatchRequest {
+            session: &mut lane.session,
+            token_ids,
+            positions: &[],
+            // Real terminal decode steps sample every iteration; warm the
+            // shape that includes the sampler's logits row, and attach the
+            // samplers so the sampler-aware graph reservation happens here
+            // rather than on the first request.
+            sampling: terminal.then_some(warmup_sampling),
+            input: input_frame,
+            sample_last: terminal,
+            phase: IterationBatchPhase::Decode,
+        });
+    }
+    requests
+}
+
 impl RuntimeState {
     /// Active execution lanes with token state. Sampling configuration alone
     /// reserves a real lane at position zero, but cannot fill a decode wave:
@@ -333,41 +371,18 @@ impl RuntimeState {
         if lanes.is_empty() {
             return;
         }
-        let mut requests = Vec::with_capacity(lanes.len());
         let warmup_sampling = SamplingConfig {
             enabled: true,
             temperature: 0.0,
             ..SamplingConfig::default()
         };
-        for (lane, _) in lanes.iter_mut() {
-            // Real requests configure chat sampling through the frontend
-            // before their first iteration; that configuration is what
-            // attaches the backend sampler and grows the reservation. Walk
-            // the same entry here so the sampler-aware reservation is built
-            // at startup instead of on the first request.
-            if terminal {
-                if let Err(error) = lane.session.configure_chat_sampling(
-                    WARMUP_SAMPLING_METADATA,
-                    0,
-                    Some(&warmup_sampling),
-                ) {
-                    tracing::warn!(?error, "serving warmup could not configure chat sampling");
-                }
-            }
-            requests.push(IterationBatchRequest {
-                session: &mut lane.session,
-                token_ids: &token_ids,
-                positions: &[],
-                // Real terminal decode steps sample every iteration; warm the
-                // shape that includes the sampler's logits row, and attach
-                // the samplers so the sampler-aware graph reservation happens
-                // here rather than on the first request.
-                sampling: terminal.then_some(&warmup_sampling),
-                input: input_frame.as_ref(),
-                sample_last: terminal,
-                phase: IterationBatchPhase::Decode,
-            });
-        }
+        let mut requests = build_decode_warmup_requests(
+            &mut lanes,
+            &token_ids,
+            input_frame.as_ref(),
+            terminal,
+            &warmup_sampling,
+        );
         let warmed = StageSession::iteration_batch_sampled(&mut requests).map(|_| ());
         if let Err(error) = &warmed {
             tracing::warn!(
