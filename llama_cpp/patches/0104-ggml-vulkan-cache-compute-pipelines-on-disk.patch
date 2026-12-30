@@ -1,0 +1,253 @@
+From 516155e434c60b965363d5aff942c663c5efba14 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 30 Dec 2026 19:40:00 +0000
+Subject: [PATCH] ggml-vulkan: cache compute pipelines on disk
+
+Add an opt-in VkPipelineCache controlled by GGML_VK_PIPELINE_CACHE_DIR. The cache file is keyed by vendor, device, driver version and driver pipeline cache UUID. Pipelines are created against the cache, and a background writer serializes it after a short quiet period and on device teardown so a stage can be stopped without losing compiled programs. Loading an incompatible or corrupt cache starts empty.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |   9 ++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 174 ++++++++++++++++++++++-
+ 2 files changed, 182 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index a85cd2ef0..dacee7b8b 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml-vulkan.h"
+ 
++#include <thread>
+ #include <vulkan/vulkan_core.h>
+ 
+ #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
+@@ -735,6 +736,14 @@ struct vk_device_struct {
+     bool pipeline_robustness;
+     bool memory_priority;
+     vk::Device device;
++    vk::PipelineCache pipeline_cache;
++    std::string pipeline_cache_path;
++    std::mutex pipeline_cache_mutex;
++    std::condition_variable pipeline_cache_cv;
++    std::thread pipeline_cache_thread;
++    bool pipeline_cache_dirty = false;
++    bool pipeline_cache_stop = false;
++    uint64_t pipeline_cache_generation = 0;
+     uint32_t vendor_id;
+     vk::DriverId driver_id;
+     vk_device_architecture architecture;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index a2e19ba03..399218850 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,5 +1,151 @@
+ #include "ggml-vulkan-common.h"
+ 
++#include <chrono>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <thread>
++
++static std::string ggml_vk_pipeline_cache_file_name(const vk::PhysicalDeviceProperties & properties) {
++    char uuid[VK_UUID_SIZE * 2 + 1];
++    for (uint32_t index = 0; index < VK_UUID_SIZE; ++index) {
++        std::snprintf(uuid + index * 2, 3, "%02x", properties.pipelineCacheUUID[index]);
++    }
++    char name[160];
++    std::snprintf(name, sizeof(name), "ggml-vulkan-%08x-%08x-%08x-%s.cache",
++                  properties.vendorID, properties.deviceID, properties.driverVersion, uuid);
++    return name;
++}
++
++static void ggml_vk_pipeline_cache_save_locked(vk_device_struct & device) {
++    if (!device.pipeline_cache || device.pipeline_cache_path.empty()) {
++        return;
++    }
++    std::vector<uint8_t> data;
++    try {
++        data = device.device.getPipelineCacheData(device.pipeline_cache);
++    } catch (const std::exception & error) {
++        GGML_LOG_WARN("ggml_vulkan: failed to read pipeline cache: %s\n", error.what());
++        return;
++    }
++    if (data.empty()) {
++        return;
++    }
++    const std::filesystem::path target(device.pipeline_cache_path);
++    std::filesystem::path temporary = target;
++    temporary += ".tmp";
++    {
++        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
++        if (!output) {
++            GGML_LOG_WARN("ggml_vulkan: cannot open pipeline cache %s\n", temporary.string().c_str());
++            return;
++        }
++        output.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
++        output.flush();
++        if (!output) {
++            output.close();
++            std::error_code ignored;
++            std::filesystem::remove(temporary, ignored);
++            GGML_LOG_WARN("ggml_vulkan: cannot write pipeline cache %s\n", temporary.string().c_str());
++            return;
++        }
++    }
++    std::error_code error;
++    std::filesystem::rename(temporary, target, error);
++    if (error) {
++        std::error_code ignored;
++        std::filesystem::remove(target, ignored);
++        error.clear();
++        std::filesystem::rename(temporary, target, error);
++    }
++    if (error) {
++        std::error_code ignored;
++        std::filesystem::remove(temporary, ignored);
++        GGML_LOG_WARN("ggml_vulkan: cannot replace pipeline cache %s: %s\n",
++                      target.string().c_str(), error.message().c_str());
++    }
++}
++
++static void ggml_vk_pipeline_cache_init(vk_device & device, const char * directory) {
++    if (directory == nullptr || directory[0] == '\0') {
++        return;
++    }
++    std::error_code error;
++    const std::filesystem::path cache_dir(directory);
++    std::filesystem::create_directories(cache_dir, error);
++    if (error && !std::filesystem::is_directory(cache_dir)) {
++        GGML_LOG_WARN("ggml_vulkan: cannot create pipeline cache directory %s: %s\n",
++                      cache_dir.string().c_str(), error.message().c_str());
++        return;
++    }
++    const std::filesystem::path cache_path = cache_dir / ggml_vk_pipeline_cache_file_name(device->properties);
++    std::vector<uint8_t> initial;
++    std::ifstream input(cache_path, std::ios::binary | std::ios::ate);
++    if (input) {
++        const std::streamoff size = input.tellg();
++        constexpr std::streamoff max_cache_bytes = 512LL * 1024 * 1024;
++        if (size > 0 && size <= max_cache_bytes) {
++            initial.resize(static_cast<size_t>(size));
++            input.seekg(0);
++            input.read(reinterpret_cast<char *>(initial.data()), static_cast<std::streamsize>(size));
++            if (!input) {
++                initial.clear();
++            }
++        }
++    }
++    std::lock_guard<std::mutex> lock(device->pipeline_cache_mutex);
++    try {
++        vk::PipelineCacheCreateInfo create_info;
++        if (!initial.empty()) {
++            create_info.initialDataSize = initial.size();
++            create_info.pInitialData = initial.data();
++        }
++        device->pipeline_cache = device->device.createPipelineCache(create_info);
++    } catch (const vk::SystemError & load_error) {
++        GGML_LOG_WARN("ggml_vulkan: pipeline cache %s could not load (%s); starting empty\n",
++                      cache_path.string().c_str(), load_error.what());
++        try {
++            device->pipeline_cache = device->device.createPipelineCache(vk::PipelineCacheCreateInfo{});
++        } catch (const vk::SystemError & create_error) {
++            GGML_LOG_WARN("ggml_vulkan: pipeline cache disabled: %s\n", create_error.what());
++            return;
++        }
++    }
++    device->pipeline_cache_path = cache_path.string();
++    if (!initial.empty()) {
++        GGML_LOG_INFO("ggml_vulkan: loaded pipeline cache %s (%zu bytes)\n",
++                      device->pipeline_cache_path.c_str(), initial.size());
++    } else {
++        GGML_LOG_INFO("ggml_vulkan: using pipeline cache %s\n", device->pipeline_cache_path.c_str());
++    }
++    vk_device_struct * raw = device.get();
++    device->pipeline_cache_thread = std::thread([raw]() {
++        std::unique_lock<std::mutex> guard(raw->pipeline_cache_mutex);
++        while (!raw->pipeline_cache_stop) {
++            raw->pipeline_cache_cv.wait(guard, [raw]() {
++                return raw->pipeline_cache_stop || raw->pipeline_cache_dirty;
++            });
++            if (raw->pipeline_cache_stop) {
++                break;
++            }
++            raw->pipeline_cache_dirty = false;
++            uint64_t generation = raw->pipeline_cache_generation;
++            while (!raw->pipeline_cache_stop) {
++                const bool changed = raw->pipeline_cache_cv.wait_for(
++                    guard, std::chrono::seconds(1), [raw, generation]() {
++                        return raw->pipeline_cache_stop ||
++                               raw->pipeline_cache_generation != generation;
++                    });
++                if (!changed) {
++                    ggml_vk_pipeline_cache_save_locked(*raw);
++                    break;
++                }
++                generation = raw->pipeline_cache_generation;
++            }
++        }
++    });
++}
++
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+     vk::PhysicalDeviceProperties props = device.getProperties();
+ 
+@@ -776,7 +922,10 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
+ #endif
+ 
+     try {
+-        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
++        std::lock_guard<std::mutex> cache_guard(device->pipeline_cache_mutex);
++        const VkPipelineCache cache = device->pipeline_cache ?
++            static_cast<VkPipelineCache>(device->pipeline_cache) : VK_NULL_HANDLE;
++        pipeline->pipeline = device->device.createComputePipeline(cache, compute_pipeline_create_info).value;
+     } catch (const vk::SystemError& e) {
+         std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
+         throw;
+@@ -835,6 +984,12 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
+         pipeline->compiled = true;
+         pipeline->compile_pending = false;
+     }
++    if (device->pipeline_cache) {
++        std::lock_guard<std::mutex> cache_guard(device->pipeline_cache_mutex);
++        device->pipeline_cache_dirty = true;
++        ++device->pipeline_cache_generation;
++        device->pipeline_cache_cv.notify_one();
++    }
+     device->compile_cv.notify_all();
+ }
+ 
+@@ -5483,6 +5638,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+                 vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
+         }
+ 
++        ggml_vk_pipeline_cache_init(device, getenv("GGML_VK_PIPELINE_CACHE_DIR"));
++
+         // Queues
+         device->compute_queue = ggml_vk_create_queue(device, compute_queue_family_index, 0, { vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer }, false);
+ 
+@@ -17884,6 +18041,21 @@ vk_device_struct::~vk_device_struct() {
+ 
+     VK_LOG_DEBUG("destroy device " << name);
+ 
++    {
++        std::lock_guard<std::mutex> cache_guard(pipeline_cache_mutex);
++        pipeline_cache_stop = true;
++        pipeline_cache_cv.notify_all();
++    }
++    if (pipeline_cache_thread.joinable()) {
++        pipeline_cache_thread.join();
++    }
++    if (pipeline_cache) {
++        std::lock_guard<std::mutex> cache_guard(pipeline_cache_mutex);
++        ggml_vk_pipeline_cache_save_locked(*this);
++        device.destroyPipelineCache(pipeline_cache);
++        pipeline_cache = vk::PipelineCache{};
++    }
++
+     device.destroyFence(fence);
+ 
+     ggml_vk_destroy_buffer(sync_staging);
+-- 
+2.53.0
+

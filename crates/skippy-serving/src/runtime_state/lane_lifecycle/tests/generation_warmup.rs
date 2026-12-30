@@ -6,6 +6,7 @@ fn fixture(lanes: u32) -> Result<Arc<Mutex<RuntimeState>>> {
 }
 
 fn fixture_with_batch(lanes: u32, batch: Option<(u32, u32)>) -> Result<Arc<Mutex<RuntimeState>>> {
+    skippy_runtime::test_support::require_native_runtime();
     let path = std::env::var_os("SKIPPY_WARMUP_STAGE_CONFIG")
         .context("set SKIPPY_WARMUP_STAGE_CONFIG to a full causal-model stage config")?;
     let mut config: StageConfig = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -16,6 +17,41 @@ fn fixture_with_batch(lanes: u32, batch: Option<(u32, u32)>) -> Result<Arc<Mutex
         config.n_ubatch = Some(n_ubatch);
     }
     crate::runtime_state::load_runtime(&config)?.context("fixture must load a native model")
+}
+
+#[test]
+#[ignore = "requires SKIPPY_WARMUP_STAGE_CONFIG and a local causal GGUF stage"]
+fn staged_activation_warmup_keeps_every_lane_usable() -> Result<()> {
+    let runtime = fixture(4)?;
+    let mut runtime = runtime.lock().unwrap();
+    if runtime.input_activation_boundary().is_none() {
+        return Ok(());
+    }
+    runtime.prewarm_idle_sessions(4)?;
+    runtime.warmup_generation_graph()?;
+    runtime.warmup_serving_shapes(16)?;
+    assert_eq!(runtime.idle_sessions.len(), 4);
+    assert!(runtime.free_lane_indices.is_empty());
+    assert!(
+        runtime
+            .idle_sessions
+            .iter()
+            .all(|lane| lane.session.token_count() == 0)
+    );
+    let frame = runtime.warmup_input_frame(2)?;
+    let terminal = runtime.is_terminal_warmup_stage();
+    runtime.iteration_batch_sampled(&[RuntimeIterationBatchRequest {
+        session_id: "staged-warm-request",
+        token_ids: &[0, 0],
+        positions: &[],
+        sampling: None,
+        input: frame.as_ref(),
+        sample_last: terminal,
+        phase: IterationBatchPhase::Prefill,
+    }])?;
+    runtime.drop_session_timed("staged-warm-request")?;
+    assert_eq!(runtime.idle_sessions.len(), 4);
+    Ok(())
 }
 
 #[test]

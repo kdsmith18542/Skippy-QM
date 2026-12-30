@@ -529,7 +529,13 @@ fn run_binary_stage(
         activation_width_from_graph("input", input_boundary, config.layer_start > 0)?;
     let output_activation_width =
         activation_width_from_graph("output", output_boundary, config.downstream.is_some())?;
-    prewarm_binary_stage(&runtime, &config, max_inflight, &telemetry)?;
+    prewarm_binary_stage(
+        &runtime,
+        &config,
+        max_inflight,
+        openai.is_none(),
+        &telemetry,
+    )?;
     if let Some(meter) = compute_meter {
         lock_runtime(&runtime).set_compute_meter(meter);
     }
@@ -695,15 +701,47 @@ fn prewarm_binary_stage(
     runtime: &Arc<Mutex<crate::runtime_state::RuntimeState>>,
     config: &StageConfig,
     max_inflight: usize,
+    warm_generation: bool,
     telemetry: &Telemetry,
 ) -> Result<()> {
     if max_inflight > 0 {
         let timer = Instant::now();
-        let sessions = lock_runtime(runtime)
+        let mut state = lock_runtime(runtime);
+        let generation_graph_warmed = if warm_generation {
+            state
+                .warmup_generation_graph()
+                .context("prewarm binary stage generation graph")?
+        } else {
+            false
+        };
+        let prefill_warmup_tokens = if warm_generation {
+            config
+                .n_ubatch
+                .or(config.n_batch)
+                .unwrap_or(512)
+                .min(config.ctx_size.saturating_sub(64)) as usize
+        } else {
+            0
+        };
+        if warm_generation {
+            state
+                .warmup_serving_shapes(prefill_warmup_tokens)
+                .context("prewarm binary stage serving shapes")?;
+        }
+        let sessions = state
             .prewarm_idle_sessions(max_inflight)
             .context("prewarm binary stage runtime sessions")?;
+        drop(state);
         let mut attrs = lifecycle_attrs(config);
         attrs.insert("llama_stage.max_inflight".to_string(), json!(max_inflight));
+        attrs.insert(
+            "llama_stage.generation_graph_warmed".to_string(),
+            json!(generation_graph_warmed),
+        );
+        attrs.insert(
+            "llama_stage.prefill_warmup_tokens".to_string(),
+            json!(prefill_warmup_tokens),
+        );
         attrs.insert(
             "llama_stage.lane_count".to_string(),
             json!(sessions.lane_count),

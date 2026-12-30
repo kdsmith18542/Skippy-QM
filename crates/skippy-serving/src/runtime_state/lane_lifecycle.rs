@@ -1,10 +1,52 @@
 use super::*;
+use skippy_runtime::{
+    ACTIVATION_FRAME_VERSION, ACTIVATION_MAX_PARTS, ActivationDesc, ActivationPartDesc,
+    GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I32,
+};
 
 // An empty metadata string clears chat sampling instead of
 // configuring it (the native entry's early-out), so the attach the
 // warmup exists to provoke never happened. A minimal grammar-free
 // metadata document reaches the real configure path.
 const WARMUP_SAMPLING_METADATA: &str = r#"{"grammar":""}"#;
+
+fn build_decode_warmup_requests<'a>(
+    lanes: &'a mut [(RuntimeLaneSession, bool)],
+    token_ids: &'a [i32],
+    input_frame: Option<&'a ActivationFrame>,
+    terminal: bool,
+    warmup_sampling: &'a SamplingConfig,
+) -> Vec<IterationBatchRequest<'a>> {
+    let mut requests = Vec::with_capacity(lanes.len());
+    for (lane, _) in lanes.iter_mut() {
+        // Real requests configure chat sampling through the frontend before
+        // their first iteration; that configuration is what attaches the
+        // backend sampler and grows the reservation.
+        if terminal
+            && let Err(error) = lane.session.configure_chat_sampling(
+                WARMUP_SAMPLING_METADATA,
+                0,
+                Some(warmup_sampling),
+            )
+        {
+            tracing::warn!(?error, "serving warmup could not configure chat sampling");
+        }
+        requests.push(IterationBatchRequest {
+            session: &mut lane.session,
+            token_ids,
+            positions: &[],
+            // Real terminal decode steps sample every iteration; warm the
+            // shape that includes the sampler's logits row, and attach the
+            // samplers so the sampler-aware graph reservation happens here
+            // rather than on the first request.
+            sampling: terminal.then_some(warmup_sampling),
+            input: input_frame,
+            sample_last: terminal,
+            phase: IterationBatchPhase::Decode,
+        });
+    }
+    requests
+}
 
 impl RuntimeState {
     /// Active execution lanes with token state. Sampling configuration alone
@@ -90,10 +132,28 @@ impl RuntimeState {
             bail!("all execution lanes are busy");
         };
         let mut lane = borrowed.lane;
-        let result = lane
-            .session
-            .decode_step(token_id)
-            .and_then(|_| lane.session.reset());
+        let staged = self.has_staged_activation_boundaries();
+        let result = if staged {
+            (|| -> Result<()> {
+                let input_frame = self.warmup_input_frame(1)?;
+                let token_ids = [if input_frame.is_some() { 0 } else { token_id }];
+                let request = IterationBatchRequest {
+                    session: &mut lane.session,
+                    token_ids: &token_ids,
+                    positions: &[],
+                    sampling: None,
+                    input: input_frame.as_ref(),
+                    sample_last: self.is_terminal_warmup_stage(),
+                    phase: IterationBatchPhase::Decode,
+                };
+                StageSession::iteration_batch_sampled(&mut [request])?;
+                lane.session.reset()
+            })()
+        } else {
+            lane.session
+                .decode_step(token_id)
+                .and_then(|_| lane.session.reset())
+        };
         self.park_borrowed_lane(
             BorrowedLane {
                 lane,
@@ -107,22 +167,121 @@ impl RuntimeState {
 
     /// Whether [`Self::warmup_generation_graph`] can run for this runtime.
     fn can_warm_generation_graph(&self) -> bool {
-        // Prewarming invokes decode_step. Encode-only models cannot decode,
-        // and encoder-decoder models must encode a source first.
+        // Prewarming invokes a decode step. Encode-only models cannot decode,
+        // and encoder-decoder models must encode a source first. Staged causal
+        // slices are supported with a synthetic input activation frame.
         if !matches!(
             self.model.workload_info().map(|info| info.kind),
             Ok(ModelWorkload::CausalGeneration)
         ) {
             return false;
         }
-        if self.model.input_activation_boundary().is_some()
-            || self.model.output_activation_boundary().is_some()
-        {
-            return false;
-        }
         // DiffusionGemma runs non-causally with no KV memory, so a decode
         // step has no graph to warm and the reset would fail.
         !self.serves_system_one()
+    }
+
+    fn has_staged_activation_boundaries(&self) -> bool {
+        self.model.input_activation_boundary().is_some()
+            || self.model.output_activation_boundary().is_some()
+    }
+
+    fn is_terminal_warmup_stage(&self) -> bool {
+        self.model.output_activation_boundary().is_none()
+    }
+
+    fn warmup_input_frame(&self, token_count: usize) -> Result<Option<ActivationFrame>> {
+        let Some(boundary) = self.model.input_activation_boundary() else {
+            return Ok(None);
+        };
+        let token_count = u32::try_from(token_count).context("warmup token count exceeds u32")?;
+        self.warmup_activation_frame(boundary, token_count)
+            .map(Some)
+    }
+
+    fn warmup_activation_frame(
+        &self,
+        boundary: ActivationBoundaryDesc,
+        token_count: u32,
+    ) -> Result<ActivationFrame> {
+        let expected_parts = boundary.parts()?;
+        if token_count == 0 {
+            bail!("warmup activation frame requires at least one token");
+        }
+        let mut parts = [ActivationPartDesc::default(); ACTIVATION_MAX_PARTS];
+        let mut payload_bytes = 0_u64;
+        for (index, expected) in expected_parts.iter().enumerate() {
+            let element_bytes = match expected.ggml_type {
+                GGML_TYPE_F32 | GGML_TYPE_I32 => 4_u64,
+                GGML_TYPE_F16 | 30 => 2_u64,
+                other => bail!("warmup activation frame does not support ggml type {other}"),
+            };
+            let rank =
+                usize::try_from(expected.rank).context("activation part rank exceeds usize")?;
+            if rank == 0 || rank > 4 {
+                bail!("activation part rank {rank} is invalid");
+            }
+            let token_axis = usize::try_from(expected.token_axis)
+                .context("activation part token axis is negative")?;
+            if token_axis >= rank {
+                bail!("activation part token axis {token_axis} is outside rank {rank}");
+            }
+            let mut dimensions = [0_i64; 4];
+            for dimension in 0..rank {
+                dimensions[dimension] = if dimension == token_axis {
+                    i64::from(token_count)
+                } else if expected.dimensions[dimension] > 0 {
+                    expected.dimensions[dimension]
+                } else {
+                    1
+                };
+            }
+            let mut byte_strides = [0_u64; 4];
+            let mut stride = element_bytes;
+            for dimension in 0..rank {
+                byte_strides[dimension] = stride;
+                let extent = u64::try_from(dimensions[dimension])
+                    .context("activation part dimension is negative")?;
+                stride = stride
+                    .checked_mul(extent)
+                    .context("activation part byte count overflows")?;
+            }
+            let part_bytes = stride;
+            let next = payload_bytes
+                .checked_add(part_bytes)
+                .context("activation payload byte count overflows")?;
+            parts[index] = ActivationPartDesc {
+                identity: expected.identity,
+                ggml_type: expected.ggml_type,
+                rank: expected.rank,
+                token_axis: expected.token_axis,
+                flags: expected.flags,
+                dimensions,
+                byte_strides,
+                payload_offset: payload_bytes,
+                payload_bytes: part_bytes,
+            };
+            payload_bytes = next;
+        }
+        let payload_len =
+            usize::try_from(payload_bytes).context("activation payload exceeds usize")?;
+        Ok(ActivationFrame {
+            desc: ActivationDesc {
+                version: ACTIVATION_FRAME_VERSION,
+                producer_stage_index: 0,
+                layer_start: 0,
+                layer_end: i32::try_from(self.layer_start)
+                    .context("layer start exceeds activation frame range")?,
+                token_count,
+                sequence_count: 1,
+                part_count: u32::try_from(expected_parts.len())
+                    .context("activation part count exceeds u32")?,
+                payload_bytes,
+                frontier_identity: boundary.frontier_identity,
+                parts,
+            },
+            payload: vec![0_u8; payload_len],
+        })
     }
 
     /// Reserve the compute graphs serving will actually use before the first
@@ -157,17 +316,24 @@ impl RuntimeState {
         let mut lane = borrowed.lane;
         let warmed = (|| {
             // The native context clamps configured limits during loading.
-            let tokens = vec![token_id; prefill_tokens.min(lane.session.batch_size()?)];
+            let count = prefill_tokens.min(lane.session.batch_size()?);
+            let input_frame = self.warmup_input_frame(count)?;
+            let tokens = if input_frame.is_some() {
+                vec![0; count]
+            } else {
+                vec![token_id; count]
+            };
             let request = IterationBatchRequest {
                 session: &mut lane.session,
                 token_ids: &tokens,
                 positions: &[],
                 sampling: None,
-                input: None,
-                // Real prefill chunks sample their final row: the graph the
-                // reservation must cover includes the output head, which a
-                // consumerless warmup iteration omits entirely.
-                sample_last: true,
+                input: input_frame.as_ref(),
+                // Real prefill chunks on a terminal stage sample their final
+                // row: the graph reservation must cover the output head,
+                // which a consumerless warmup iteration omits entirely.
+                // Non-terminal stages only export their activation frontier.
+                sample_last: self.is_terminal_warmup_stage(),
                 phase: IterationBatchPhase::Prefill,
             };
             StageSession::iteration_batch_sampled(&mut [request]).map(|_| ())
@@ -189,43 +355,34 @@ impl RuntimeState {
     }
 
     fn warmup_concurrent_decode_shape(&mut self, token_id: i32) {
+        let terminal = self.is_terminal_warmup_stage();
+        let input_frame = match self.warmup_input_frame(1) {
+            Ok(frame) => frame,
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "serving decode-wave warmup could not build an input activation frame; keeping lazy reservation"
+                );
+                return;
+            }
+        };
+        let token_ids = [if input_frame.is_some() { 0 } else { token_id }];
         let mut lanes = self.borrow_warmup_wave();
         if lanes.is_empty() {
             return;
         }
-        let mut requests = Vec::with_capacity(lanes.len());
         let warmup_sampling = SamplingConfig {
             enabled: true,
             temperature: 0.0,
             ..SamplingConfig::default()
         };
-        for (lane, _) in lanes.iter_mut() {
-            // Real requests configure chat sampling through the frontend
-            // before their first iteration; that configuration is what
-            // attaches the backend sampler and grows the reservation. Walk
-            // the same entry here so the sampler-aware reservation is built
-            // at startup instead of on the first request.
-            if let Err(error) = lane.session.configure_chat_sampling(
-                WARMUP_SAMPLING_METADATA,
-                0,
-                Some(&warmup_sampling),
-            ) {
-                tracing::warn!(?error, "serving warmup could not configure chat sampling");
-            }
-            requests.push(IterationBatchRequest {
-                session: &mut lane.session,
-                token_ids: std::slice::from_ref(&token_id),
-                positions: &[],
-                // Real decode steps sample every iteration; warm the shape
-                // that includes the sampler's logits row, and attach the
-                // samplers so the sampler-aware graph reservation happens
-                // here rather than on the first request.
-                sampling: Some(&warmup_sampling),
-                input: None,
-                sample_last: true,
-                phase: IterationBatchPhase::Decode,
-            });
-        }
+        let mut requests = build_decode_warmup_requests(
+            &mut lanes,
+            &token_ids,
+            input_frame.as_ref(),
+            terminal,
+            &warmup_sampling,
+        );
         let warmed = StageSession::iteration_batch_sampled(&mut requests).map(|_| ());
         if let Err(error) = &warmed {
             tracing::warn!(
@@ -276,6 +433,9 @@ impl RuntimeState {
     }
 
     fn warmup_sampler_reservation(&mut self, token_id: i32, warmup_sampling: &SamplingConfig) {
+        if !self.is_terminal_warmup_stage() {
+            return;
+        }
         // Converge the sampler-aware reservation: sampling attaches happen
         // after an iteration's decode, so the warmup so far can end with
         // the re-reserve armed (or never consumed) and the reservation
@@ -287,11 +447,34 @@ impl RuntimeState {
             return;
         };
         let mut lane = borrowed.lane;
-        let converged = lane
-            .session
-            .configure_chat_sampling(WARMUP_SAMPLING_METADATA, 0, Some(warmup_sampling))
-            .and_then(|_| lane.session.decode_step(token_id))
-            .and_then(|_| lane.session.reset());
+        let staged = self.has_staged_activation_boundaries();
+        let converged = if staged {
+            (|| -> Result<()> {
+                lane.session.configure_chat_sampling(
+                    WARMUP_SAMPLING_METADATA,
+                    0,
+                    Some(warmup_sampling),
+                )?;
+                let input_frame = self.warmup_input_frame(1)?;
+                let token_ids = [if input_frame.is_some() { 0 } else { token_id }];
+                let request = IterationBatchRequest {
+                    session: &mut lane.session,
+                    token_ids: &token_ids,
+                    positions: &[],
+                    sampling: Some(warmup_sampling),
+                    input: input_frame.as_ref(),
+                    sample_last: true,
+                    phase: IterationBatchPhase::Decode,
+                };
+                StageSession::iteration_batch_sampled(&mut [request])?;
+                lane.session.reset()
+            })()
+        } else {
+            lane.session
+                .configure_chat_sampling(WARMUP_SAMPLING_METADATA, 0, Some(warmup_sampling))
+                .and_then(|_| lane.session.decode_step(token_id))
+                .and_then(|_| lane.session.reset())
+        };
         self.park_borrowed_lane(
             BorrowedLane {
                 lane,
