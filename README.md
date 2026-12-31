@@ -25,14 +25,12 @@ ways:
   operator configures a file or an OTLP endpoint.
 - `serve` adds opt-in token ID input and output for stage 0.
 - `plan-split` accepts `--split-at` and `--run-id`, so the caller chooses the
-  stored GGUF layer ranges. For looped trunks such as Inkling 2 Mini
-  (`inkling2_loop`), the helper holding the repeated core runs all its visits
-  and owns their state and KV slots; cuts inside the core are refused.
+  stored GGUF layer ranges. Looped trunks such as Inkling 2 Mini stay on one
+  worker with their repeated core; cuts inside the core are refused.
 - `plan-split --source-sha256` takes the digest of a model the caller has
   already checked, so planning does not read the whole file.
-- Split stages warm every serving shape at startup from a synthetic activation
-  frame, and `GGML_VK_PIPELINE_CACHE_DIR` keeps a per-device Vulkan compute
-  pipeline cache between runs.
+- Split stages pre-warm at startup, and Vulkan compute pipelines can be cached
+  on disk with `GGML_VK_PIPELINE_CACHE_DIR`.
 - Only stage 0 and the final stage handle token IDs: the stages between them
   get zeros and masked guesses, and predicted tokens never return through them.
 - The first stage waits for a loading downstream as long as
@@ -59,10 +57,10 @@ ways:
   out, because ONNX Runtime needs AVX as soon as the program starts.
 
 Releases are Linux x86_64 builds for CPU, Vulkan and CUDA 12 (GTX 10 through
-RTX 50, without NCCL), plus Windows x86_64 CPU and Vulkan bundles, made by
+RTX 50, without NCCL) and Windows x86_64 CPU and Vulkan bundles, produced by
 [`quiltmesh-release.yml`](.github/workflows/quiltmesh-release.yml). Linux
-builds need glibc 2.35 (Ubuntu 22.04, Debian 12) or newer and `libgomp1`.
-macOS and ROCm builds remain upstream's.
+builds require glibc 2.35 (Ubuntu 22.04, Debian 12) and `libgomp1`. macOS and
+ROCm builds remain upstream's.
 
 ## Build and run
 
