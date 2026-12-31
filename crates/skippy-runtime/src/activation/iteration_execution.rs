@@ -508,8 +508,12 @@ pub(super) fn validate_serial_decode_request(request: &IterationBatchRequest<'_>
     let framed_origin = request.session.token_count() == 0
         && request.input.is_some()
         && (request.positions.is_empty() || request.positions == [0]);
+    let source_origin = request.session.token_count() == 0
+        && !request.session.terminal_stage
+        && request.input.is_none()
+        && (request.positions.is_empty() || request.positions == [0]);
     anyhow::ensure!(
-        request.session.token_count() > 0 || framed_origin,
+        request.session.token_count() > 0 || framed_origin || source_origin,
         "serial decode fallback requires an established session or a framed origin decode"
     );
     anyhow::ensure!(
@@ -517,8 +521,8 @@ pub(super) fn validate_serial_decode_request(request: &IterationBatchRequest<'_>
         "serial decode fallback requires exactly one token"
     );
     anyhow::ensure!(
-        request.sample_last,
-        "serial decode fallback requires sampling"
+        request.sample_last || !request.session.terminal_stage,
+        "serial decode fallback requires sampling on a terminal stage"
     );
     if let Some(position) = request.positions.first() {
         anyhow::ensure!(

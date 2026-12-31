@@ -57,6 +57,38 @@ fn serial_decode_accepts_framed_origin_for_recurrent_downstream_stage() {
     }
 }
 
+/// Recurrent source and downstream stages may warm a decode without sampling.
+#[test]
+fn serial_decode_accepts_nonterminal_origin_and_unsampled_decode() {
+    for input in [
+        None,
+        Some(ActivationFrame {
+            desc: activation_desc(1),
+            payload: vec![1],
+        }),
+    ] {
+        let mut session = StageSession {
+            raw: ptr::null_mut(),
+            token_count: 0,
+            terminal_stage: false,
+            batched_activation_exports: false,
+            dflash: None,
+            dflash_split: None,
+            _model_owner: None,
+        };
+        let request = IterationBatchRequest {
+            session: &mut session,
+            token_ids: &[7],
+            positions: &[],
+            sampling: None,
+            input: input.as_ref(),
+            sample_last: false,
+            phase: IterationBatchPhase::Decode,
+        };
+        validate_serial_decode_request(&request).unwrap();
+    }
+}
+
 /// Serial decode rejects invalid token counts, phases and positions.
 #[test]
 fn serial_decode_rejects_invalid_decode_shapes() {
