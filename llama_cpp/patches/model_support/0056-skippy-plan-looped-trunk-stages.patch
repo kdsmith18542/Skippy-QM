@@ -1,0 +1,643 @@
+From 3d7ae8e5885c1c0d4f54ce4ff3e1e411337523e6 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 30 Dec 2026 18:08:28 -0600
+Subject: [PATCH] skippy: plan looped trunk stages by stored layer ranges
+
+---
+ src/llama-graph.cpp                         | 21 +++--
+ src/llama-graph.h                           |  3 +
+ src/llama-model.cpp                         | 88 ++++++++++++++++++---
+ src/llama-model.h                           |  8 ++
+ src/models/inkling2.cpp                     |  1 +
+ src/models/models.h                         |  3 +-
+ src/skippy/block_boundaries.cpp             | 10 +--
+ src/skippy/block_boundaries.h               |  5 +-
+ src/skippy/session.cpp                      |  6 +-
+ src/skippy/stage_plan.cpp                   | 38 +++++++--
+ src/skippy/stage_realization.cpp            | 17 +++-
+ src/skippy/tests/graph_contract_cases.cmake |  7 +-
+ src/skippy/tests/graph_contract_models.cpp  | 52 ++++++------
+ src/skippy/tests/noalloc_graph_planning.cpp |  5 +-
+ 14 files changed, 197 insertions(+), 67 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 3bf2113d4..b35cf1858 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2177,6 +2177,13 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     ctx0             (res->get_ctx()),
+     gf               (res->get_gf()) {
+         res->set_params(params);
++        state_layer_by_slot.assign(hparams.n_layer_all, -1);
++        for (int32_t visit = 0; visit < n_layer; ++visit) {
++            const int32_t slot = model.layer_for_visit(visit);
++            if (slot >= 0 && slot < static_cast<int32_t>(state_layer_by_slot.size())) {
++                state_layer_by_slot[slot] = visit;
++            }
++        }
+     }
+ 
+ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
+@@ -2209,22 +2216,26 @@ void llm_graph_context::record_receipt_layer_boundary(
+ }
+ 
+ void llm_graph_context::state_read(skippy_state_kind kind, ggml_tensor * storage, int il) const {
++    const int32_t state_layer = il >= 0 && il < static_cast<int32_t>(state_layer_by_slot.size()) &&
++            state_layer_by_slot[il] >= 0 ? state_layer_by_slot[il] : il;
+     res->state_effects.push_back({kind, skippy_state_access::read,
+-            il, skippy_state_canonical_storage(storage), nullptr, -1,
+-            il >= n_layer ? skippy_state_residency::per_stage : skippy_state_residency::layer_local});
++            state_layer, skippy_state_canonical_storage(storage), nullptr, -1,
++            state_layer >= n_layer ? skippy_state_residency::per_stage : skippy_state_residency::layer_local});
+ }
+ 
+ void llm_graph_context::state_write(skippy_state_kind kind, ggml_tensor * storage, ggml_tensor * effect_node, int il) const {
+     const ggml_tensor * canonical = skippy_state_canonical_storage(storage);
++    const int32_t state_layer = il >= 0 && il < static_cast<int32_t>(state_layer_by_slot.size()) &&
++            state_layer_by_slot[il] >= 0 ? state_layer_by_slot[il] : il;
+     int64_t ordinal = 0;
+     for (const auto & effect : res->state_effects) {
+         if (effect.access == skippy_state_access::write && effect.kind == kind &&
+-                effect.layer == il && effect.storage == canonical) {
++                effect.layer == state_layer && effect.storage == canonical) {
+             ++ordinal;
+         }
+     }
+-    res->state_effects.push_back({kind, skippy_state_access::write, il, canonical, effect_node, ordinal,
+-            il >= n_layer ? skippy_state_residency::per_stage : skippy_state_residency::layer_local});
++    res->state_effects.push_back({kind, skippy_state_access::write, state_layer, canonical, effect_node, ordinal,
++            state_layer >= n_layer ? skippy_state_residency::per_stage : skippy_state_residency::layer_local});
+ }
+ 
+ void llm_graph_context::request_input(ggml_tensor * tensor, const char * identity) const {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index a7ea0759d..ece7f880c 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1381,6 +1381,9 @@ struct llm_graph_context {
+     ggml_context * ctx0 = nullptr;
+     ggml_cgraph  * gf   = nullptr;
+ 
++    // Maps a cache slot to the execution visit ordinal used for state ownership.
++    std::vector<int32_t> state_layer_by_slot;
++
+     llm_graph_context(const llm_graph_params & params);
+     virtual ~llm_graph_context() = default;
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f73d0f1bd..456cfae7f 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1986,6 +1986,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     for (int il = 0; il < n_layer_all; ++il) {
+         pimpl->dev_layer[il] = get_layer_buft_list(il);
+     }
++    // Repeated cache slots share the physical layer's weights and device.
++    for (int il = 0; il < n_layer_all; ++il) {
++        if (n_layer_phys() < n_layer_all) {
++            const int phys = layer_phys(il);
++            if (phys >= 0 && phys < n_layer_all && phys != il) {
++                pimpl->dev_layer[il] = pimpl->dev_layer[phys];
++            }
++        }
++    }
+ 
+     // assign the output layer
+     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+@@ -3089,7 +3098,55 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+     return layers[il].rope_short;
+ }
+ 
++bool llama_model::stage_range_visits(
++        int32_t layer_start, int32_t layer_end,
++        int32_t & visit_start, int32_t & visit_end) const {
++    visit_start = 0;
++    visit_end   = 0;
++    const int32_t n_layer = n_layer_phys();
++    const int32_t n_visit = static_cast<int32_t>(hparams.n_layer());
++    if (layer_start < 0 || layer_start >= layer_end || layer_end > n_layer || n_visit <= 0) {
++        return false;
++    }
++    std::vector<bool> covered(static_cast<size_t>(n_layer), false);
++    bool any  = false;
++    bool left = false;
++    for (int32_t visit = 0; visit < n_visit; ++visit) {
++        const int32_t slot = layer_for_visit(visit);
++        if (slot < 0 || slot >= static_cast<int32_t>(hparams.n_layer_all)) {
++            return false;
++        }
++        const int32_t phys = layer_phys(slot);
++        const bool in = phys >= layer_start && phys < layer_end;
++        if (in) {
++            if (left) {
++                return false;
++            }
++            if (!any) {
++                visit_start = visit;
++                any = true;
++            }
++            visit_end = visit + 1;
++            if (phys >= 0 && phys < n_layer) {
++                covered[static_cast<size_t>(phys)] = true;
++            }
++        } else if (any) {
++            left = true;
++        }
++    }
++    if (!any) {
++        return false;
++    }
++    for (int32_t layer = layer_start; layer < layer_end; ++layer) {
++        if (!covered[static_cast<size_t>(layer)]) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ static llama_memory_i::layer_filter_cb skippy_select_stage_memory(
++        const llama_model & model,
+         llama_memory_i::layer_filter_cb filter,
+         enum llama_context_type ctx_type,
+         const skippy_graph_selection & stage_selection,
+@@ -3098,10 +3155,21 @@ static llama_memory_i::layer_filter_cb skippy_select_stage_memory(
+         return filter;
+     }
+ 
+-    const int32_t layer_start = stage_selection.layer_start;
+-    const int32_t layer_end   = stage_selection.layer_end;
+-    return [filter = std::move(filter), layer_start, layer_end, layer_count](int32_t il) {
+-        const bool in_stage = il >= layer_start && il < layer_end;
++    int32_t visit_start = 0;
++    int32_t visit_end   = 0;
++    if (!model.stage_range_visits(stage_selection.layer_start, stage_selection.layer_end,
++                visit_start, visit_end)) {
++        return [](int32_t) { return false; };
++    }
++    std::vector<bool> stage_slots(model.hparams.n_layer_all, false);
++    for (int32_t visit = visit_start; visit < visit_end && visit < layer_count; ++visit) {
++        const int32_t slot = model.layer_for_visit(visit);
++        if (slot >= 0 && slot < static_cast<int32_t>(stage_slots.size())) {
++            stage_slots[slot] = true;
++        }
++    }
++    return [filter = std::move(filter), stage_slots = std::move(stage_slots), layer_count](int32_t il) {
++        const bool in_stage = il >= 0 && il < static_cast<int32_t>(stage_slots.size()) && stage_slots[il];
+         // Auxiliary state domains are described by ordinals outside the
+         // decoder layer interval and are replicated per stage. This rule is
+         // semantic and applies to every architecture; no family sentinel is
+@@ -3155,10 +3223,10 @@ llama_memory_i * llama_model::create_memory(
+             {
+                 // only sparse (MSA) layers carry an indexer key cache; leading
+                 // dense layers only use the base K/V cache
+-                auto filter_base = skippy_select_stage_memory(nullptr, params.ctx_type, stage_selection, hparams.n_layer());
++                auto filter_base = skippy_select_stage_memory(*this, nullptr, params.ctx_type, stage_selection, hparams.n_layer());
+                 llama_kv_cache::layer_filter_cb filter_idx =
+                     [&](int32_t il) { return (uint32_t) il < hparams.n_layer() && hparams.is_indexer_full(il); };
+-                filter_idx = skippy_select_stage_memory(std::move(filter_idx), params.ctx_type, stage_selection, hparams.n_layer());
++                filter_idx = skippy_select_stage_memory(*this, std::move(filter_idx), params.ctx_type, stage_selection, hparams.n_layer());
+                 res = new llama_kv_cache_msa(
+                         *this,
+                         params.no_alloc,
+@@ -3508,7 +3576,7 @@ llama_memory_i * llama_model::create_memory(
+                             cparams.n_seq_max,
+                             cparams.n_rs_seq,
+                             false,
+-                            skippy_select_stage_memory(nullptr, params.ctx_type, stage_selection, hparams.n_layer()));
++                            skippy_select_stage_memory(*this, nullptr, params.ctx_type, stage_selection, hparams.n_layer()));
+                 } else if (llm_arch_is_hybrid(arch) && !mtp_on_hybrid_qwen && !mtp_on_hybrid_nemotron) {
+                     // The main difference between hybrid architectures is the
+                     // layer filters, so pick the right one here
+@@ -3588,8 +3656,8 @@ llama_memory_i * llama_model::create_memory(
+                     if (!filter_recr) {
+                         filter_recr = [&](uint32_t il) { return hparams.is_recr(il); };
+                     }
+-                    filter_attn = skippy_select_stage_memory(std::move(filter_attn), params.ctx_type, stage_selection, hparams.n_layer());
+-                    filter_recr = skippy_select_stage_memory(std::move(filter_recr), params.ctx_type, stage_selection, hparams.n_layer());
++                    filter_attn = skippy_select_stage_memory(*this, std::move(filter_attn), params.ctx_type, stage_selection, hparams.n_layer());
++                    filter_recr = skippy_select_stage_memory(*this, std::move(filter_recr), params.ctx_type, stage_selection, hparams.n_layer());
+ 
+                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                         // Use hybrid-iswa for hybrid models with SWA
+@@ -3679,7 +3747,7 @@ llama_memory_i * llama_model::create_memory(
+                         }
+                     }
+ 
+-                    filter = skippy_select_stage_memory(std::move(filter), params.ctx_type, stage_selection, hparams.n_layer());
++                    filter = skippy_select_stage_memory(*this, std::move(filter), params.ctx_type, stage_selection, hparams.n_layer());
+ 
+                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                         GGML_ASSERT(hparams.is_swa_any());
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 5e79d2db9..3e049134b 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1100,7 +1100,15 @@ struct llama_model {
+ 
+     // The model file counts a repeated layer once, even when each pass has separate memory.
+     virtual int n_layer_phys() const { return hparams.n_layer(); }
++    virtual int layer_phys(int il) const { return il; }
+     virtual int layer_for_visit(int visit) const { return visit; }
++    // False when a raw-embedding input profile would have a different staged
++    // activation frontier than the token-input profiles.
++    virtual bool stage_plan_raw_embedding_profiles() const { return true; }
++    // Maps a stored physical layer range [layer_start, layer_end) to the contiguous
++    // execution visit range it owns. A range that splits a looped core is rejected.
++    bool stage_range_visits(int32_t layer_start, int32_t layer_end,
++            int32_t & visit_start, int32_t & visit_end) const;
+ 
+     // True when opened via skippy_model_open_for_receipt_audit with only a
+     // subset of tensors resident; defers graph reservation until receipt graph
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index a79c43cee..9753216a7 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -289,6 +289,7 @@ void llama_model_inkling2::graph::build_inputs() {
+ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
+         ggml_tensor * messages, const loop_layer * loop) {
+     GGML_ASSERT(!messages == !loop);
++    mix_stacks.clear();
+ 
+     const auto & layer = model.layers[il];
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index c57517b51..821bf5837 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2901,7 +2901,8 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+ 
+     int n_layer_phys() const override { return n_phys; }
+     int layer_for_visit(int visit) const override;
+-    int layer_phys(int il) const;
++    int layer_phys(int il) const override;
++    bool stage_plan_raw_embedding_profiles() const override { return false; }
+ 
+     int      n_phys     = 0;
+     uint32_t core_start = 0;
+diff --git a/src/skippy/block_boundaries.cpp b/src/skippy/block_boundaries.cpp
+index 12bd49ffe..587d580b1 100644
+--- a/src/skippy/block_boundaries.cpp
++++ b/src/skippy/block_boundaries.cpp
+@@ -55,15 +55,15 @@ bool skippy_validate_block_boundaries(
+             return false;
+         }
+         if (prev_exit != nullptr && entry.tensor != prev_exit) {
+-            // a looped trunk restarts from the output of a block before the previous one
++            // A looped trunk restarts a pass from an earlier block exit.
+             const bool reenters = std::any_of(boundaries.begin(), boundaries.begin() + (index - 2),
+                     [&](const skippy_block_boundary & earlier) {
+                         return earlier.kind == skippy_block_boundary_kind::exit && earlier.tensor == entry.tensor;
+                     });
+-            error = reenters
+-                    ? boundary_error("layer %" PRId32 " entry re-enters an earlier block exit; a looped trunk is not a linear block chain", layer)
+-                    : boundary_error("layer %" PRId32 " entry does not chain from the previous exit", layer);
+-            return false;
++            if (!reenters) {
++                error = boundary_error("layer %" PRId32 " entry does not chain from the previous exit", layer);
++                return false;
++            }
+         }
+         prev_exit = exit.tensor;
+     }
+diff --git a/src/skippy/block_boundaries.h b/src/skippy/block_boundaries.h
+index 7c9aae114..a9a9a93ef 100644
+--- a/src/skippy/block_boundaries.h
++++ b/src/skippy/block_boundaries.h
+@@ -33,8 +33,9 @@ struct skippy_block_boundary {
+ // records are unordered or interleaved, an entry/exit pair is mismatched, a
+ // record lies outside the declared range, or a canonical tensor is null.
+ // Consecutive blocks must chain: the entry tensor of layer N+1 must be the
+-// exit tensor of layer N, so a registered frontier cannot silently diverge
+-// from the values that actually cross it.
++// exit tensor of layer N, or re-enter an earlier block exit for a looped
++// trunk, so a registered frontier cannot silently diverge from the values
++// that actually cross it.
+ bool skippy_validate_block_boundaries(
+         const std::vector<skippy_block_boundary> & boundaries,
+         int32_t layer_start,
+diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
+index 82955d7e2..b817a840d 100644
+--- a/src/skippy/session.cpp
++++ b/src/skippy/session.cpp
+@@ -69,10 +69,10 @@ int32_t skippy_stage_layer_count(const llama_model * model) {
+         return 0;
+     }
+ 
+-    // Stage ranges cover the executable trunk. Appended NextN/MTP blocks are
++    // Stage ranges are stored layer ordinals. Appended NextN/MTP blocks are
+     // retained by the final stage's tensor filter and executed by its MTP
+-    // sidecar, but they are not additional pipeline stages.
+-    return llama_model_n_layer(model);
++    // sidecar; repeated looped visits use the same stored layer ordinal.
++    return model->n_layer_phys();
+ }
+ 
+ int32_t skippy_claim_execution_lane(skippy_model * model) {
+diff --git a/src/skippy/stage_plan.cpp b/src/skippy/stage_plan.cpp
+index 22bb67c61..7859580ca 100644
+--- a/src/skippy/stage_plan.cpp
++++ b/src/skippy/stage_plan.cpp
+@@ -5,6 +5,7 @@
+ #include "graph_identity.h"
+ #include "model_load_config_internal.h"
+ #include "package_tensor_binding.h"
++#include "runtime_support.h"
+ #include "stage_slice_plan.h"
+ #include "../vendor/nlohmann/json.hpp"
+ 
+@@ -124,6 +125,9 @@ struct skippy_stage_plan {
+     model_owner model;
+     std::vector<context_owner> contexts;
+     skippy_guarded_stage_slice_plan guarded;
++    int32_t layer_count = 0;
++    int32_t layer_start = 0;
++    int32_t layer_end = 0;
+     std::vector<char> strings;
+     skippy_stage_plan_desc_v1 descriptor{};
+     std::vector<profile_output> profiles;
+@@ -211,7 +215,7 @@ bool build_execution_contract(skippy_stage_plan & plan, const skippy_stage_plann
+     nlohmann::ordered_json auxiliary = nlohmann::ordered_json::array();
+     for (const auto & entry : mtp) auxiliary.push_back({{"offset", entry.first}, {"parameters", entry.second}});
+     nlohmann::ordered_json contract = {{"version", 1},
+-        {"layer_start", plan.guarded.layer_start}, {"layer_end", plan.guarded.layer_end},
++        {"layer_start", plan.layer_start}, {"layer_end", plan.layer_end},
+         {"decoder", decoder}, {"mtp", auxiliary}};
+     if (!embeddings.empty()) {
+         contract["decoder_embeddings"] = embeddings;
+@@ -234,9 +238,9 @@ bool build_descriptors(skippy_stage_plan & plan, std::string & error) {
+     plan.descriptor.struct_size = sizeof(skippy_stage_plan_desc_v1);
+     plan.descriptor.package_id = plan.add_string(plan.package_id);
+     plan.descriptor.plan_id = plan.add_string(plan.plan_id);
+-    plan.descriptor.layer_count = plan.guarded.layer_count;
+-    plan.descriptor.layer_start = plan.guarded.layer_start;
+-    plan.descriptor.layer_end = plan.guarded.layer_end;
++    plan.descriptor.layer_count = plan.layer_count;
++    plan.descriptor.layer_start = plan.layer_start;
++    plan.descriptor.layer_end = plan.layer_end;
+     plan.descriptor.profile_count = plan.guarded.profiles.size();
+     plan.descriptor.resident_tensor_count = plan.guarded.resident_parameter_identities.size();
+     append_values(plan, plan.guarded.resident_parameter_identities, plan.residents);
+@@ -268,11 +272,19 @@ bool build_descriptors(skippy_stage_plan & plan, std::string & error) {
+         append_values(plan, profile.slice.request_input_identities, output.requests);
+         for (size_t index = 0; index < profile.slice.state_effects.size(); ++index) {
+             const auto & effect = profile.slice.state_effects[index];
++            int32_t state_layer = effect.layer;
++            if (plan.model && effect.residency == skippy_state_residency::layer_local &&
++                    state_layer >= 0 && state_layer < static_cast<int32_t>(plan.model->hparams.n_layer())) {
++                const int32_t slot = plan.model->layer_for_visit(state_layer);
++                if (slot >= 0) {
++                    state_layer = plan.model->layer_phys(slot);
++                }
++            }
+             output.states.push_back({SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION,
+                 sizeof(skippy_stage_plan_state_desc_v1),
+                 plan.add_string(profile.slice.state_effect_identities[index]),
+                 descriptor_state_kind(effect.kind), static_cast<int32_t>(effect.access),
+-                effect.layer, static_cast<int32_t>(effect.residency), effect.write_ordinal});
++                state_layer, static_cast<int32_t>(effect.residency), effect.write_ordinal});
+         }
+         plan.profiles.push_back(std::move(output));
+     }
+@@ -387,7 +399,7 @@ bool add_mtp_profiles(
+         std::string & error) {
+     // A router cache slot can reuse nextn storage without being an MTP head.
+     if (planner.model->hparams.router_layer >= 0 ||
+-            plan.guarded.layer_end != plan.guarded.layer_count ||
++            plan.layer_end != plan.layer_count ||
+             llama_model_n_layer_nextn(planner.model.get()) <= 0) {
+         return true;
+     }
+@@ -557,10 +569,16 @@ skippy_status skippy_stage_planner_realize_v1(
+         *out_plan = nullptr;
+     }
+     if (planner == nullptr || out_plan == nullptr || layer_start < 0 || layer_start >= layer_end ||
+-            layer_end > llama_model_n_layer(planner == nullptr ? nullptr : planner->model.get())) {
++            layer_end > skippy_stage_layer_count(planner == nullptr ? nullptr : planner->model.get())) {
+         return fail(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
+                 "stage planner range and output are invalid");
+     }
++    int32_t visit_start = 0;
++    int32_t visit_end   = 0;
++    if (!planner->model->stage_range_visits(layer_start, layer_end, visit_start, visit_end)) {
++        return fail(out_error, SKIPPY_STATUS_UNSUPPORTED,
++                "stage layer range splits a looped core or is not contiguous");
++    }
+     if (llama_model_has_encoder(planner->model.get()) && llama_model_has_decoder(planner->model.get())) {
+         return fail(out_error, SKIPPY_STATUS_UNSUPPORTED,
+                 "stage planner does not support encoder-decoder cross-attention");
+@@ -569,6 +587,9 @@ skippy_status skippy_stage_planner_realize_v1(
+         auto plan = std::make_unique<skippy_stage_plan>();
+         plan->package_id = planner->package_id;
+         plan->model = planner->model;
++        plan->layer_count = skippy_stage_layer_count(planner->model.get());
++        plan->layer_start = layer_start;
++        plan->layer_end = layer_end;
+         std::vector<skippy_stage_profile_input> inputs;
+         inputs.reserve(planner->profiles.size() * 2);
+         std::string error;
+@@ -579,6 +600,7 @@ skippy_status skippy_stage_planner_realize_v1(
+                 return fail(out_error, SKIPPY_STATUS_UNSUPPORTED, error);
+             }
+             const bool supports_embeddings =
++                planner->model->stage_plan_raw_embedding_profiles() &&
+                 std::any_of(input.request_inputs->begin(), input.request_inputs->end(),
+                             [](const auto & request) { return request.identity.compare(0, 11, "embeddings.") == 0; });
+             inputs.push_back(input);
+@@ -594,7 +616,7 @@ skippy_status skippy_stage_planner_realize_v1(
+                 plan->contexts.push_back(std::move(context));
+             }
+         }
+-        if (!skippy_build_guarded_stage_slice_plan(inputs, layer_start, layer_end,
++        if (!skippy_build_guarded_stage_slice_plan(inputs, visit_start, visit_end,
+                     plan->guarded, error) ||
+                 !add_mtp_profiles(*planner, *plan, error) ||
+                 !build_execution_contract(*plan, *planner, error) || !build_descriptors(*plan, error)) {
+diff --git a/src/skippy/stage_realization.cpp b/src/skippy/stage_realization.cpp
+index c390308d7..f92ba0f7c 100644
+--- a/src/skippy/stage_realization.cpp
++++ b/src/skippy/stage_realization.cpp
+@@ -126,6 +126,11 @@ void add_layer_input_outputs(
+         if (tensor == nullptr || in_graph.count(tensor) != 0 || layer >= n_blocks + (n_blocks > 0)) {
+             continue;
+         }
++        // A looped pass can enter from an activation import rather than the
++        // previous layer in this stage; that detached input is already present.
++        if (result.get_stage_block_boundary(tensor) != tensor) {
++            continue;
++        }
+         int32_t lower = -1;
+         int32_t upper = -1;
+         if (layer < n_blocks) {
+@@ -230,6 +235,14 @@ void skippy_realize_stage_graph(
+                 params.cparams.nextn_layer_offset, auxiliary.parameter_identities);
+         return;
+     }
++    int32_t visit_start = 0;
++    int32_t visit_end   = 0;
++    if (!model.stage_range_visits(
++                params.build_inputs.selection.layer_start,
++                params.build_inputs.selection.layer_end,
++                visit_start, visit_end)) {
++        throw std::runtime_error("admitted stage range is not a contiguous execution layer interval");
++    }
+     skippy_stage_slice_selection selection;
+     if (!skippy_select_live_stage_slice(
+                 result.get_gf(),
+@@ -238,8 +251,8 @@ void skippy_realize_stage_graph(
+                 parameters,
+                 result.get_request_input_bindings(),
+                 static_cast<int32_t>(params.model->hparams.n_layer()),
+-                params.build_inputs.selection.layer_start,
+-                params.build_inputs.selection.layer_end,
++                visit_start,
++                visit_end,
+                 selection,
+                 error,
+                 primary_output(result))) {
+diff --git a/src/skippy/tests/graph_contract_cases.cmake b/src/skippy/tests/graph_contract_cases.cmake
+index 467e19dfe..f73068c62 100644
+--- a/src/skippy/tests/graph_contract_cases.cmake
++++ b/src/skippy/tests/graph_contract_cases.cmake
+@@ -192,9 +192,8 @@ set_tests_properties(skippy_laguna_stage_layer_inputs PROPERTIES
+ # geometry, expert count and attention blocks of inkling2 in one synthetic lane
+ # and the looped trunk of inkling2_loop, the architecture of the released
+ # model, in another, so neither can be mistaken for a real-artifact
+-# certification. Every pass of a looped trunk restarts from the prelude output,
+-# so the stage planner has no linear block chain through it: that lane pins the
+-# rejection instead of a split contract.
++# certification. The looped lane plans every stored-layer cut; cuts that split
++# the repeated core must reject as unsupported.
+ set(inkling2_contract_dir "${SKIPPY_MODEL_FIXTURE_DIR}/contract-inkling2-synthetic")
+ file(MAKE_DIRECTORY "${inkling2_contract_dir}")
+ add_test(NAME skippy_generate_contract_inkling2_synthetic COMMAND skippy-model-fixture-generator
+@@ -211,6 +210,6 @@ add_test(NAME skippy_generate_contract_inkling2_mini_synthetic COMMAND skippy-mo
+     --arch inkling2_loop --graph-contract 24 2304 --contract-mtp 0 --out "${inkling2_mini_contract_dir}")
+ set_tests_properties(skippy_generate_contract_inkling2_mini_synthetic PROPERTIES FIXTURES_SETUP contract-inkling2-mini-synthetic)
+ add_test(NAME skippy_graph_contract_inkling2_mini_synthetic COMMAND skippy-graph-contract-models
+-    "${inkling2_mini_contract_dir}/graph-contract.gguf" looped-trunk-rejection)
++    "${inkling2_mini_contract_dir}/graph-contract.gguf" causal-tokens)
+ set_tests_properties(skippy_graph_contract_inkling2_mini_synthetic PROPERTIES
+     FIXTURES_REQUIRED contract-inkling2-mini-synthetic TIMEOUT 900)
+diff --git a/src/skippy/tests/graph_contract_models.cpp b/src/skippy/tests/graph_contract_models.cpp
+index 072509f14..603707b0a 100644
+--- a/src/skippy/tests/graph_contract_models.cpp
++++ b/src/skippy/tests/graph_contract_models.cpp
+@@ -34,15 +34,12 @@ static int run_contract(int argc, char ** argv) {
+     const int64_t mtp_index = gguf_find_key(metadata.get(), mtp_key.c_str());
+     const int32_t mtp_layers = mtp_index < 0 ? 0 : gguf_get_val_u32(metadata.get(), mtp_index);
+     int32_t layers = gguf_get_val_u32(metadata.get(), gguf_find_key(metadata.get(), layers_key.c_str())) - mtp_layers;
+-    // a looped trunk visits its core several times, and the loader adds one cache slot per extra visit
+     const auto loop_value = [&](const char * key) -> int64_t {
+         const int64_t index = gguf_find_key(metadata.get(), (std::string(arch) + "." + key).c_str());
+         return index < 0 ? -1 : gguf_get_val_u32(metadata.get(), index);
+     };
+     const int64_t loop_start = loop_value("loop.start"), loop_end = loop_value("loop.end"), loop_count = loop_value("loop.count");
+-    if (loop_start >= 0 && loop_end >= 0 && loop_count >= 0) {
+-        layers += (loop_count - 1) * (loop_end - loop_start);
+-    }
++    const bool looped = loop_start >= 0 && loop_end >= 0 && loop_count >= 0;
+     const std::string mode = argc == 3 ? argv[2] : "causal";
+     const int32_t shared_tail = mode == "shared-kv-18" ? 18 : mode == "shared-kv-22" ? 22 : layers;
+     std::vector<skippy_stage_planner_tensor_v1> tensors;
+@@ -84,24 +81,6 @@ static int run_contract(int argc, char ** argv) {
+         return 1;
+     }
+     check_invalid_contract_requests(planner, config, layers);
+-    if (mode == "looped-trunk-rejection") {
+-        // every pass of a looped trunk restarts from the prelude output, so no range of it is a linear block chain
+-        for (int32_t start = 0; start < layers; ++start) {
+-            for (const int32_t end : { start + 1, layers }) {
+-                skippy_stage_plan * rejected = nullptr;
+-                status = skippy_stage_planner_realize_v1(planner, start, end, &rejected, &error);
+-                if (status != SKIPPY_STATUS_UNSUPPORTED || rejected != nullptr || error == nullptr ||
+-                        std::string(error->message).find("a looped trunk is not a linear block chain") == std::string::npos) {
+-                    skippy_stage_plan_free(rejected);
+-                    skippy_error_free(error);
+-                    throw std::runtime_error("looped trunk must be rejected as a non-linear block chain");
+-                }
+-                skippy_error_free(error);
+-                error = nullptr;
+-            }
+-        }
+-        return 0;
+-    }
+     if (mode == "encoder-decoder-rejection") {
+         for (int32_t start = 0; start < layers; ++start) {
+             skippy_stage_plan * rejected = nullptr;
+@@ -140,6 +119,8 @@ static int run_contract(int argc, char ** argv) {
+     for (const auto & cuts : chains) {
+         const bool forbidden_cut = std::any_of(cuts.begin() + 1, cuts.end() - 1,
+                 [shared_tail](int32_t cut) { return cut > shared_tail; });
++        const bool splits_loop_core = looped && std::any_of(cuts.begin() + 1, cuts.end() - 1,
++                [loop_start, loop_end](int32_t cut) { return cut > loop_start && cut < loop_end; });
+         std::vector<std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)>> owned;
+         std::vector<const skippy_stage_plan *> chain;
+         std::set<std::string> resident_union, state_union;
+@@ -151,6 +132,10 @@ static int run_contract(int argc, char ** argv) {
+             skippy_stage_plan_desc_v1 descriptor{};
+             status = skippy_stage_plan_describe_v1(plan, &descriptor, &error);
+             if (status != SKIPPY_STATUS_OK) { break; }
++            if (descriptor.layer_count != layers || descriptor.layer_start != cuts[i-1] || descriptor.layer_end != cuts[i]) {
++                std::fprintf(stderr, "planned stage range differs from its stored layer cut\n");
++                return 1;
++            }
+             if (descriptor.profile_count != (mode == "causal-tokens" ? 4u : 8u)) {
+                 std::fprintf(stderr, "expected token and embedding decode/prefill profiles, got %zu\n", size_t(descriptor.profile_count));
+                 return 1;
+@@ -186,6 +171,17 @@ static int run_contract(int argc, char ** argv) {
+             check_mtp_contract(plan, cuts[i] == layers ? mtp_layers : 0);
+             chain.push_back(plan);
+         }
++        if (splits_loop_core) {
++            if (status != SKIPPY_STATUS_UNSUPPORTED || !error ||
++                std::string(error->message).find("splits a looped core") == std::string::npos) {
++                std::fprintf(stderr, "looped core cut must reject before planning a stage\n");
++                skippy_error_free(error);
++                return 1;
++            }
++            skippy_error_free(error);
++            error = nullptr;
++            continue;
++        }
+         if (forbidden_cut) {
+             if (status != SKIPPY_STATUS_UNSUPPORTED || !error ||
+                 std::string(error->message).find("owned outside the requested slice") == std::string::npos) {
+@@ -227,9 +223,17 @@ static int run_contract(int argc, char ** argv) {
+     skippy_stage_planner * other_raw = nullptr;
+     if (skippy_stage_planner_create_v1(&config, &other_raw, &error) != SKIPPY_STATUS_OK) { return 1; }
+     std::unique_ptr<skippy_stage_planner, decltype(&skippy_stage_planner_free)> other(other_raw, skippy_stage_planner_free);
++    int32_t incompatible_cut = layers / 2;
++    if (looped && incompatible_cut > loop_start && incompatible_cut < loop_end) {
++        incompatible_cut = static_cast<int32_t>(loop_start);
++    }
+     skippy_stage_plan * left_raw = nullptr, * right_raw = nullptr;
+-    if (skippy_stage_planner_realize_v1(planner, 0, layers / 2, &left_raw, &error) != SKIPPY_STATUS_OK ||
+-        skippy_stage_planner_realize_v1(other.get(), layers / 2, layers, &right_raw, &error) != SKIPPY_STATUS_OK) { return 1; }
++    if (skippy_stage_planner_realize_v1(planner, 0, incompatible_cut, &left_raw, &error) != SKIPPY_STATUS_OK ||
++        skippy_stage_planner_realize_v1(other.get(), incompatible_cut, layers, &right_raw, &error) != SKIPPY_STATUS_OK) {
++        std::fprintf(stderr, "incompatible backend stage plans failed to realize: %s\n", error ? error->message : "unknown");
++        skippy_error_free(error);
++        return 1;
++    }
+     std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)> left(left_raw, skippy_stage_plan_free), right(right_raw, skippy_stage_plan_free);
+     const skippy_stage_plan * incompatible[] = {left.get(), right.get()};
+     if (skippy_stage_plan_validate_chain_v1(incompatible, 2, &error) == SKIPPY_STATUS_OK) {
+diff --git a/src/skippy/tests/noalloc_graph_planning.cpp b/src/skippy/tests/noalloc_graph_planning.cpp
+index d9960454a..a4ea5f61c 100644
+--- a/src/skippy/tests/noalloc_graph_planning.cpp
++++ b/src/skippy/tests/noalloc_graph_planning.cpp
+@@ -1014,9 +1014,8 @@ static bool check_boundary_validation_rejects() {
+         {skippy_block_boundary_kind::exit,  2, &a},
+     };
+     error.clear();
+-    if (skippy_validate_block_boundaries(looped, 0, 3, error) ||
+-            error != "layer 2 entry re-enters an earlier block exit; a looped trunk is not a linear block chain") {
+-        std::fprintf(stderr, "looped trunk boundary chain was not rejected for its re-entry: %s\n", error.c_str());
++    if (!skippy_validate_block_boundaries(looped, 0, 3, error) || !error.empty()) {
++        std::fprintf(stderr, "looped trunk boundary chain was rejected: %s\n", error.c_str());
+         return false;
+     }
+     return true;
+-- 
+2.53.0
+

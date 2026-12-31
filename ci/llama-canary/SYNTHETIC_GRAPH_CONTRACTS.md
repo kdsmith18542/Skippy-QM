@@ -64,16 +64,15 @@ before attempting decoder-only graph construction. This catches the native
 planner abort previously triggered by a two-sequence T5 request. The test does
 not claim encoder-decoder execution coverage.
 
-Inkling 2 Mini's `inkling2_loop` is the second intentional rejection case, and
-only for its loop. Every pass over the core restarts from the prelude output,
-so visit 18 enters from the exit of visit 5 instead of visit 17 and no stage
-range contains a linear block chain. Every range of the trunk, the whole model
-included, must return the exact looped-trunk diagnostic. The unlooped
-`inkling2` lane runs the same layer builder at the production topology through
-the full contract: every interior cut, the three-stage chains and both
-parameter and state unions. Stages through a looped trunk are not planned or
-executed by any lane; serving the model in one process does not use the stage
-planner.
+Inkling 2 Mini's `inkling2_loop` runs the same layer builder at the production
+topology through the full token-input contract: every interior stored-layer
+cut, the three-stage chains and both parameter and state unions. Its looped
+core spans a stored layer range whose passes are mapped to a contiguous visit
+range; a cut that splits the core must reject as unsupported. Its token-input
+profiles share one activation frontier; raw-embedding input profiles are not
+admitted for staged planning because a block input value crosses the cut.
+The unlooped `inkling2` lane runs both token and raw-embedding profiles through
+the same contract.
 
 ## Structural fixtures
 
