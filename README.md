@@ -1,5 +1,9 @@
 # Skippy-QM
 
+[![CodeQL](https://github.com/kdsmith18542/Skippy-QM/actions/workflows/github-code-scanning/codeql/badge.svg?branch=quiltmesh)](https://github.com/kdsmith18542/Skippy-QM/actions/workflows/github-code-scanning/codeql)
+[![Release](https://img.shields.io/github/v/release/kdsmith18542/Skippy-QM)](https://github.com/kdsmith18542/Skippy-QM/releases)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSING.md)
+
 > **QuiltMesh fork.** This branch is the pinned Skippy build used by
 > [QuiltMesh](https://github.com/kdsmith18542/quiltmesh) for donor stage
 > chains. It follows [Mesh-LLM/skippy](https://github.com/Mesh-LLM/skippy)
