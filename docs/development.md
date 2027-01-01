@@ -108,32 +108,22 @@ kept on protected `main` and are excluded from Dependabot updates in
 | [`llama-upgrade-repair.yml`](../.github/workflows/llama-upgrade-repair.yml) | Reusable call from `llama-upgrade.yml` | Runs the bounded repair agent against a failed upgrade candidate; ref-gated to `main`. |
 | [`release.yml`](../.github/workflows/release.yml) | Daily `17:00` UTC schedule, manual dispatch | Upstream release: stages the version commit, reuses CI/docs/inference validation, verifies and publishes the private release ledger, regroups release notes, publishes crates and deploys docs. Upstream-gated only. |
 
-### Coverage and consolidation gaps
+### CI coverage and gaps
 
-- There is no single fork aggregate status or artifact-coverage workflow.
-  `quiltmesh-ci.yml` exposes separate `automation` and `source` jobs, alongside
-  `quiltmesh-pr-checklist.yml`, `quiltmesh-vulkan-lavapipe.yml` and `deny.yml`.
-  Branch protection must select the intended fork checks explicitly. A future
-  small aggregate/coverage workflow could read check/status and artifact
-  results without rebuilding; none was added here to avoid competing with
-  existing upstream `PR checks` and fork branch protection.
+- Active fork checks are split across `quiltmesh-ci.yml`,
+  `quiltmesh-pr-checklist.yml`, `quiltmesh-vulkan-lavapipe.yml`, `deny.yml`
+  and `quiltmesh-release.yml`; there is no single aggregate status workflow.
+  Configure branch protection for the required fork checks explicitly.
 - Fork PR CI does not cover real GPU execution, quantized models, split stages
-  or Windows builds. Those paths are covered only by the upstream-only
-  workflows or by the manual/tag-triggered fork release workflow.
-- `quiltmesh-release.yml` builds and starts only the Linux x86_64 CPU bundle
-  under Ubuntu 22.04 and Debian 12. It does not run GPU inference or start the
-  Windows, Vulkan or CUDA bundles in a GPU environment, and it does not sign or
-  notarize artifacts.
-- Upstream workflows remain in the tree and several have triggers that can
-  exist on the fork even when their jobs skip. Review fork repository Actions
-  settings and required checks; in particular, `deny.yml` (no repository gate)
-  and `pr-checks.yml` `Commit convention` (no repository gate) are worth
-  checking after repository settings changes.
-- Recommended future consolidation: keep the fork's five workflows focused and
-  small; for upstream, only collapse the Depot PR dispatcher wrappers or shared
-  inference-performance entrypoints when their protected-runner constraints
-  allow it. Avoid merging the large package matrix into the fork path unless
-  GPU runners and publication secrets are intentionally added.
+  or Windows builds. Those paths are covered only by upstream workflows or the
+  manual/tag-triggered fork release workflow.
+- `quiltmesh-release.yml` builds and starts only the Linux x86_64 CPU bundle on
+  Ubuntu 22.04 and Debian 12. It does not run GPU inference or start the
+  Windows, Vulkan or CUDA bundles, and it does not sign or notarize artifacts.
+- Several retained upstream workflows can run or schedule skipped jobs on the
+  fork. In particular, `deny.yml` and the `Commit convention` job in
+  `pr-checks.yml` have no repository guard; review Actions settings and
+  required checks after repository setting changes.
 
 ## Release process
 
