@@ -1,5 +1,12 @@
 # Releasing Skippy
 
+> **QuiltMesh fork note.** This document describes the upstream
+> `Mesh-LLM/skippy` release process. The `Skippy-QM` fork publishes
+> `qm-v0.80.18-N` bundles with
+> [`quiltmesh-release.yml`](.github/workflows/quiltmesh-release.yml); see
+> [Development](docs/development.md#release-process) for the fork's draft
+> release flow. The upstream workflow below is retained for upstream use.
+
 Releases are published on GitHub in `Mesh-LLM/skippy` by
 the **Release** workflow from `main`. The workflow writes the version commit
 itself, so no version PR or hand-made tag is needed.
