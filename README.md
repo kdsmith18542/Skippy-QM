@@ -1,8 +1,10 @@
 # Skippy-QM
 
+[![CI](https://img.shields.io/github/actions/workflow/status/kdsmith18542/Skippy-QM/quiltmesh-ci.yml?branch=quiltmesh&label=CI)](https://github.com/kdsmith18542/Skippy-QM/actions/workflows/quiltmesh-ci.yml?query=branch%3Aquiltmesh)
 [![CodeQL](https://github.com/kdsmith18542/Skippy-QM/actions/workflows/github-code-scanning/codeql/badge.svg?branch=quiltmesh)](https://github.com/kdsmith18542/Skippy-QM/actions/workflows/github-code-scanning/codeql)
 [![Release](https://img.shields.io/github/v/release/kdsmith18542/Skippy-QM)](https://github.com/kdsmith18542/Skippy-QM/releases)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSING.md)
+[![Rust](https://img.shields.io/badge/Rust-1.100.1-orange?logo=rust)](rust-toolchain.toml)
 
 > **QuiltMesh fork.** This branch is the pinned Skippy build used by
 > [QuiltMesh](https://github.com/kdsmith18542/quiltmesh) for donor stage
@@ -17,6 +19,31 @@ Skippy is an AI inference engine for local and distributed workloads. It is the 
 Built on llama.cpp, Skippy adds production-focused model and runtime management, OpenAI- and Anthropic-compatible APIs, explicit pipeline parallelism, multi-tier KV caching, memory-aware scheduling, and hardware-specific optimizations.
 
 Skippy supports CPU inference and GPU acceleration through Metal, CUDA, ROCm, and Vulkan. Run it on a single machine or divide one verified model across an ordered set of workers. A single CLI and configuration model takes you from local inference to multi-machine serving.
+
+## Status
+
+- **Branch and base:** `quiltmesh`, following upstream Skippy v0.80.18. Fork
+  release tags use `qm-v0.80.18-N`; the latest tag is `qm-v0.80.18-17`.
+  See [CHANGELOG.md](CHANGELOG.md) for the fork history and
+  [Development](docs/development.md) for the workflow map and release process.
+- **Fork CI:** hosted Ubuntu checks run source, automation, native-contract
+  and Vulkan-on-lavapipe tests through
+  [`quiltmesh-ci.yml`](.github/workflows/quiltmesh-ci.yml) and
+  [`quiltmesh-vulkan-lavapipe.yml`](.github/workflows/quiltmesh-vulkan-lavapipe.yml);
+  [`quiltmesh-pr-checklist.yml`](.github/workflows/quiltmesh-pr-checklist.yml)
+  checks the PR title and acceptance criteria. Upstream's package, GPU
+  qualification and release workflows remain in the repository but are gated
+  to `Mesh-LLM/skippy` or protected `main` and do not run in this fork.
+- **Release bundles:** Linux x86_64 (CPU, Vulkan, CUDA 12) and Windows x86_64
+  (CPU, Vulkan) are built by
+  [`quiltmesh-release.yml`](.github/workflows/quiltmesh-release.yml) and pinned
+  by SHA-256 in QuiltMesh.
+- **Experimental work:** Vulkan integer-dot receipts are opt-in and not
+  qualified; see [Limitations](#limitations) and [Receipts](docs/RECEIPTS.md).
+
+The repository was extracted with filtered Git history from the original
+workspace. Its native ABI and selected compatibility field names remain stable
+where changing them would invalidate existing packages or clients.
 
 ## About this fork
 
@@ -64,7 +91,29 @@ Releases are Linux x86_64 builds for CPU, Vulkan and CUDA 12 (GTX 10 through
 RTX 50, without NCCL) and Windows x86_64 CPU and Vulkan bundles, produced by
 [`quiltmesh-release.yml`](.github/workflows/quiltmesh-release.yml). Linux
 builds require glibc 2.35 (Ubuntu 22.04, Debian 12) and `libgomp1`. macOS and
-ROCm builds remain upstream's.
+ROCm builds remain upstream's. The upstream release process is documented in
+[RELEASE.md](RELEASE.md); the fork's draft-release flow and current gaps are in
+[Development](docs/development.md#release-process).
+
+## Limitations
+
+- Fork CI runs source, automation and CPU Vulkan (lavapipe) checks on hosted
+  runners. It does not build packages, test Windows, or run GPU qualification
+  on pull requests; those remain in the upstream-only workflows or manual
+  release builds.
+- Fork release bundles are built on Linux x86_64 and Windows x86_64 only.
+  macOS and ROCm builds are not produced by this fork.
+- Linux fork bundles require glibc 2.35 or newer and `libgomp1`. CUDA builds
+  target GTX 10 through RTX 50 architectures and omit NCCL.
+- Experimental Vulkan receipts (`SKIPPY_EXPERIMENTAL_VULKAN_RECEIPTS=1`) were
+  measured on two NVIDIA cards and remain unqualified; see
+  [Receipts](docs/RECEIPTS.md).
+- ONNX serving is not included in release builds because ONNX Runtime requires
+  AVX at process start.
+- Looped-trunk stage planning keeps repeated cores on one worker; split points
+  inside the core are refused. See [Split serving](docs/SKIPPY_SPLITS.md) and
+  [Supported model families](docs/FAMILY_STATUS.md) for model-specific
+  topology constraints.
 
 ## Build and run
 
@@ -83,7 +132,9 @@ just build
 
 See the [CLI guide](crates/skippy-cli/README.md) for runtime management, model
 downloads, single-model serving, and explicit split-worker commands. See
-[CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
+[CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and
+[docs/development.md](docs/development.md) for the repository layout, local
+commands, CI workflow map and release details.
 
 ## Source layout
 
@@ -101,20 +152,58 @@ coordination in [`crates/skippy-serving`](crates/skippy-serving/), and the
 shared HTTP surface in
 [`crates/skippy-inference-api`](crates/skippy-inference-api/).
 
-## Key guides
+## Documentation
 
-- [Architecture and API boundaries](docs/ARCHITECTURE.md)
-- [Retained compatibility identifiers](docs/COMPATIBILITY.md)
-- [Configuration reference](docs/CONFIGURATION.md)
-- [Serving settings](docs/SERVING_SETTINGS.md)
-- [Continuous integration](ci/README.md)
-- [Private releases](RELEASE.md)
-- [Split serving](docs/SKIPPY_SPLITS.md)
-- [Layer package repositories](docs/LAYER_PACKAGE_REPOS.md)
-- [Qwen3-MoE native MTP](docs/QWEN3_MOE_NATIVE_MTP.md)
-- [Supported model families](docs/FAMILY_STATUS.md)
-- [Data flow](docs/DATA_FLOW.md)
+| Page | Contents |
+|---|---|
+| [Development](docs/development.md) | Layout, local commands, CI workflow map, release process and conformance status |
+| [Changelog](CHANGELOG.md) | Fork release tags and changes |
+| [Architecture and API boundaries](docs/ARCHITECTURE.md) | Crate boundaries, runtime ownership and API layers |
+| [Retained compatibility identifiers](docs/COMPATIBILITY.md) | Compatibility names and served weight formats |
+| [Configuration reference](docs/CONFIGURATION.md) | Configuration keys and defaults |
+| [Serving settings](docs/SERVING_SETTINGS.md) | Serving configuration and operator controls |
+| [Continuous integration](ci/README.md) | Upstream CI contract, runner and qualification requirements |
+| [Private releases](RELEASE.md) | Upstream release process |
+| [Split serving](docs/SKIPPY_SPLITS.md) | Split-stage planning and serving |
+| [Layer package repositories](docs/LAYER_PACKAGE_REPOS.md) | Package repository layout and use |
+| [Qwen3-MoE native MTP](docs/QWEN3_MOE_NATIVE_MTP.md) | Native MTP composition and limits |
+| [Supported model families](docs/FAMILY_STATUS.md) | Family support matrix and exceptions |
+| [Model qualification](docs/FAMILY_QUALIFICATION.md) | Qualification process and evidence |
+| [Native parity](docs/NATIVE_PARITY.md) | Native family parity frontdoor and constraints |
+| [Receipts](docs/RECEIPTS.md) | Inference receipt protocol, audit and open limitations |
+| [Data flow](docs/DATA_FLOW.md) | Request and activation flow |
+| [Contributing](CONTRIBUTING.md) | Development workflow and commit conventions |
+| [Security](SECURITY.md) | Vulnerability reporting and scope |
+| [Licensing](LICENSING.md) | Fork and upstream license terms |
 
-The repository was extracted with filtered Git history from the original
-workspace. Its native ABI and selected compatibility field names remain stable
-where changing them would invalidate existing packages or clients.
+## Development
+
+Local development uses [Just](Justfile):
+
+```bash
+just build          # CLI and adjacent native runtime
+just test           # offline Rust and API tests
+just lint           # formatting, Clippy and FFI binding checks
+just ci             # lint, test and llama-check
+```
+
+Commit subjects follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/);
+run `just hooks-install` once per clone and `just check-commits` before
+pushing. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+[docs/development.md](docs/development.md) for the full command list.
+
+## Security
+
+Report security vulnerabilities privately through GitHub's advisory flow; do
+not open a public issue. Fork-specific reports go to
+[kdsmith18542/Skippy-QM](https://github.com/kdsmith18542/Skippy-QM/security/advisories/new),
+and upstream Skippy reports go to
+[Mesh-LLM/skippy](https://github.com/Mesh-LLM/skippy/security/advisories/new).
+See [SECURITY.md](SECURITY.md) for scope and what to include.
+
+## License
+
+The QuiltMesh fork is licensed under AGPL-3.0-or-later. Upstream Skippy code
+remains under its own terms (`MIT OR Apache-2.0`), and patches in
+`llama_cpp/patches` remain under llama.cpp's MIT license. See
+[LICENSING.md](LICENSING.md) and [LICENSE](LICENSE) for details.

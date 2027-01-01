@@ -1,5 +1,8 @@
 # Contributing to Skippy
 
+See [Development](docs/development.md) for the repository layout, local
+commands, CI workflow map, release process and current conformance status.
+
 Install Rust, Just, CMake, Ninja, and the native toolchain for the
 backend you are building. Repository commands run from the root:
 
